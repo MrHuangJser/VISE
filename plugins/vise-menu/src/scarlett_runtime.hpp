@@ -197,6 +197,19 @@ inline void note_vehicle_pool_scan() noexcept {
 void unlock_and_clear_hotwire(const natives::Invoker& inv,
                               vise::NativeHandle vehicle) noexcept;
 
+// Probes TRACKER slot (native + CVehicleModComponent) and installed mod list, then strips
+// any detected tracker items, all 5 verified tracker tier hashes, and the TRACKER slot hash
+// via VEHICLE::_REMOVE_MOD_ITEM_FROM_VEHICLE (0xBAF45734DD937C4E).
+// Returns the count of distinct tracker hashes detected before removal (0 if none detected).
+int remove_vehicle_trackers(const natives::Invoker& inv,
+                            vise::NativeHandle vehicle,
+                            uint32_t* out_detected_hash = nullptr) noexcept;
+
+// Clears vehicle theft/wanted/alarm flags and marks the vehicle as player-owned using the
+// gentle 1.0.2.1 ownership & alarm natives (without disabling global law/crime response).
+void clear_vehicle_theft_and_alarm_state(const natives::Invoker& inv,
+                                         vise::NativeHandle vehicle) noexcept;
+
 // ---------------------------------------------------------------------------
 // Single-Weapon Inventory Acquisition (GTA VI 1.0.2.1 inventory transaction)
 // ---------------------------------------------------------------------------
@@ -334,6 +347,23 @@ inline constexpr uint32_t kTrackerTier2Hash    = 0x3A402C7Eu; // binary-verified
 inline constexpr uint32_t kAdvancedTrackerHash = 0xBCD8A25Fu; // joaat32("ADVANCED_TRACKER")
 inline constexpr uint32_t kTrackerTier4Hash    = 0x2147F71Cu; // binary-verified TRACKER tier 4
 inline constexpr uint32_t kMilitaryTrackerHash = 0x6CFDDD3Eu; // joaat32("MILITARY_TRACKER")
+
+inline constexpr std::array<uint32_t, 5> kTrackerModHashes = {
+    kBasicTrackerHash,
+    kTrackerTier2Hash,
+    kAdvancedTrackerHash,
+    kTrackerTier4Hash,
+    kMilitaryTrackerHash,
+};
+
+[[nodiscard]] constexpr bool is_tracker_mod_hash(uint32_t hash) noexcept {
+    for (const uint32_t tracker : kTrackerModHashes) {
+        if (hash == tracker) {
+            return true;
+        }
+    }
+    return false;
+}
 
 struct VerifiedModPart {
     uint32_t hash;

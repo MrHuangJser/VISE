@@ -2155,6 +2155,93 @@ void unlock_and_clear_hotwire(const natives::Invoker& inv,
     inv.call<void>(natives::hash::SET_VEHICLE_HOTWIRE_B, vehicle, false);
 }
 
+int remove_vehicle_trackers(const natives::Invoker& inv,
+                            vise::NativeHandle vehicle,
+                            uint32_t* out_detected_hash) noexcept {
+    if (out_detected_hash != nullptr) {
+        *out_detected_hash = 0u;
+    }
+    if (!inv.ready() || !vehicle.valid()) {
+        return 0;
+    }
+    if (!inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, vehicle)) {
+        return 0;
+    }
+
+    int detected_count = 0;
+    try {
+        std::vector<uint32_t> detected;
+        detected.reserve(8u);
+        auto push_unique = [](std::vector<uint32_t>& dst, uint32_t hash) {
+            if (hash == 0u || hash == 0xFFFFFFFFu) {
+                return;
+            }
+            if (std::find(dst.begin(), dst.end(), hash) == dst.end()) {
+                dst.push_back(hash);
+            }
+        };
+
+        const uint32_t slot_native = inv.call<uint32_t>(
+            natives::hash::GET_CURRENT_MOD_ITEM_IN_SLOT, vehicle, kTrackerSlotHash);
+        push_unique(detected, slot_native);
+
+        uint32_t slot_ecs = 0u;
+        if (read_vehicle_mod_part(vehicle, kTrackerSlotHash, slot_ecs)) {
+            push_unique(detected, slot_ecs);
+        }
+
+        std::vector<uint32_t> installed;
+        uint32_t plate_style = 0u;
+        if (read_vehicle_mods(vehicle, installed, plate_style)) {
+            for (const uint32_t hash : installed) {
+                if (is_tracker_mod_hash(hash)) {
+                    push_unique(detected, hash);
+                }
+            }
+        }
+
+        detected_count = static_cast<int>(detected.size());
+        if (out_detected_hash != nullptr && !detected.empty()) {
+            *out_detected_hash = detected.front();
+        }
+
+        std::vector<uint32_t> targets;
+        targets.reserve(detected.size() + kTrackerModHashes.size() + 1u);
+        for (const uint32_t hash : detected) {
+            push_unique(targets, hash);
+        }
+        for (const uint32_t hash : kTrackerModHashes) {
+            push_unique(targets, hash);
+        }
+        push_unique(targets, kTrackerSlotHash);
+
+        for (const uint32_t hash : targets) {
+            inv.call<void>(natives::hash::SET_VEHICLE_MOD_REMOVE, vehicle, hash);
+        }
+    } catch (...) {
+        for (const uint32_t hash : kTrackerModHashes) {
+            inv.call<void>(natives::hash::SET_VEHICLE_MOD_REMOVE, vehicle, hash);
+        }
+        inv.call<void>(natives::hash::SET_VEHICLE_MOD_REMOVE, vehicle, kTrackerSlotHash);
+    }
+    return detected_count;
+}
+
+void clear_vehicle_theft_and_alarm_state(const natives::Invoker& inv,
+                                         vise::NativeHandle vehicle) noexcept {
+    if (!inv.ready() || !vehicle.valid()) {
+        return;
+    }
+    if (!inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, vehicle)) {
+        return;
+    }
+    inv.call<void>(natives::hash::SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER, vehicle, true);
+    inv.call<void>(natives::hash::SET_VEHICLE_IS_STOLEN, vehicle, false);
+    inv.call<void>(natives::hash::SET_VEHICLE_IS_WANTED, vehicle, false);
+    inv.call<void>(natives::hash::SET_VEHICLE_ALARM, vehicle, false);
+    inv.call<void>(natives::hash::SET_VEHICLE_ALARM_TIME, vehicle, static_cast<int32_t>(0));
+}
+
 // ---------------------------------------------------------------------------
 // Single-Weapon Acquisition
 // ---------------------------------------------------------------------------

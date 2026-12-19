@@ -7035,10 +7035,17 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
         const MenuRow* upgraded_row = find_row(opts_page, "Spawn Upgraded / Pit-Stopped");
         CHECK(upgraded_row != nullptr && upgraded_row->on_toggle);
         CHECK(find_row(opts_page, "Delete Previous Spawned Vehicle") != nullptr);
+        const MenuRow* trackers_row = find_row(opts_page, "Remove Trackers on Spawn");
+        CHECK(trackers_row != nullptr && trackers_row->kind == RowKind::Toggle &&
+              trackers_row->bool_val == true && trackers_row->on_toggle != nullptr);
+        trackers_row->on_toggle(false);
         upgraded_row->on_toggle(true);
         MenuPage opts_page2 = trainer.build_page("veh_spawn_opts");
         const MenuRow* upgraded_row2 = find_row(opts_page2, "Spawn Upgraded / Pit-Stopped");
         CHECK(upgraded_row2 != nullptr && upgraded_row2->bool_val == true);
+        const MenuRow* trackers_row2 = find_row(opts_page2, "Remove Trackers on Spawn");
+        CHECK(trackers_row2 != nullptr && trackers_row2->bool_val == false);
+        trackers_row2->on_toggle(true);
     }
 
     // 3d. Slow-Motion Presets (1.0x, 0.5x, 0.25x, 0.1x) + Shutdown Restore cleanup

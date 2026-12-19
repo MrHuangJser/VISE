@@ -32,6 +32,7 @@
 #include "vehicle_favorites.hpp"
 #include "vehicle_handling.hpp"
 #include "vehicle_hazard_logic.hpp"
+#include "vehicle_tracker_logic.hpp"
 #include "wardrobe_catalog_data.hpp"
 #include "wardrobe_logic.hpp"
 #include "wardrobe_random.hpp"
@@ -5075,6 +5076,178 @@ void test_menu_chrome_studio() {
     CHECK(history.knobs().accent_lift == -1.0f);
 }
 
+void test_vehicle_tracker_strip_logic() {
+    using namespace vise_menu;
+
+    // 1. is_tracker_mod_hash matches all 5 verified tracker tiers and rejects non-tracker hashes.
+    CHECK(scarlett::is_tracker_mod_hash(scarlett::kBasicTrackerHash));
+    CHECK(scarlett::is_tracker_mod_hash(scarlett::kTrackerTier2Hash));
+    CHECK(scarlett::is_tracker_mod_hash(scarlett::kAdvancedTrackerHash));
+    CHECK(scarlett::is_tracker_mod_hash(scarlett::kTrackerTier4Hash));
+    CHECK(scarlett::is_tracker_mod_hash(scarlett::kMilitaryTrackerHash));
+    CHECK(!scarlett::is_tracker_mod_hash(0u));
+    CHECK(!scarlett::is_tracker_mod_hash(0xFFFFFFFFu));
+    CHECK(!scarlett::is_tracker_mod_hash(scarlett::kTrackerSlotHash));
+    CHECK(!scarlett::is_tracker_mod_hash(scarlett::kNitrousPartHash));
+    CHECK(!scarlett::is_tracker_mod_hash(scarlett::kNitrousCategoryHash));
+    CHECK(!scarlett::is_tracker_mod_hash(scarlett::kSlotPaint1));
+    CHECK(!scarlett::is_tracker_mod_hash(0x12345678u));
+    for (const auto& part : scarlett::kVerifiedModParts) {
+        CHECK(scarlett::is_tracker_mod_hash(part.hash) == (part.slot_hash == scarlett::kTrackerSlotHash));
+    }
+
+    auto make_handle = [](uint64_t id) -> vise::NativeHandle {
+        return vise::NativeHandle{id, 0x100u + id};
+    };
+
+    // 2. Rejects invalid handle and no-op enqueue.
+    {
+        tracker_logic::TrackerStripQueue q;
+        CHECK(!q.enqueue(vise::NativeHandle{0u, 0u}, true, true));
+        CHECK(!q.enqueue(make_handle(1u), false, false));
+        CHECK(q.empty());
+    }
+
+    // 3. Full 4-stage schedule (+0.15s, +0.50s, +1.20s, +4.50s) with strip + unlock.
+    {
+        tracker_logic::TrackerStripQueue q;
+        const auto veh = make_handle(10u);
+        CHECK(q.enqueue(veh, true, true));
+        CHECK(q.size() == 1u);
+
+        struct Event {
+            std::size_t stage;
+            double t;
+            tracker_logic::TrackerStripStageAction action;
+        };
+        std::vector<Event> events;
+        double now = 0.0;
+        const double step = 0.05;
+        for (int i = 0; i < 100; ++i) {
+            now += step;
+            q.tick(step,
+                   [](vise::NativeHandle) { return true; },
+                   [&](vise::NativeHandle h, std::size_t stage,
+                       const tracker_logic::TrackerStripStageAction& act) {
+                       CHECK(tracker_logic::handles_same(h, veh));
+                       events.push_back({stage, now, act});
+                   });
+        }
+        CHECK(q.empty());
+        CHECK(events.size() == 4u);
+        if (events.size() == 4u) {
+            CHECK(events[0].stage == 0u && events[0].t >= 0.149 && events[0].t <= 0.21);
+            CHECK(events[0].action.strip_trackers && events[0].action.clear_theft_alarm && !events[0].action.reassert_unlock);
+            CHECK(events[1].stage == 1u && events[1].t >= 0.499 && events[1].t <= 0.56);
+            CHECK(events[1].action.strip_trackers && !events[1].action.clear_theft_alarm && !events[1].action.reassert_unlock);
+            CHECK(events[2].stage == 2u && events[2].t >= 1.199 && events[2].t <= 1.26);
+            CHECK(events[2].action.strip_trackers && events[2].action.clear_theft_alarm && events[2].action.reassert_unlock);
+            CHECK(events[3].stage == 3u && events[3].t >= 4.499 && events[3].t <= 4.56);
+            CHECK(events[3].action.strip_trackers && events[3].action.clear_theft_alarm && events[3].action.reassert_unlock);
+        }
+    }
+
+    // 4. Unlock-only mode (remove_trackers=false, unlock=true) fires only at +1.20s and +4.50s.
+    {
+        tracker_logic::TrackerStripQueue q;
+        const auto veh = make_handle(20u);
+        CHECK(q.enqueue(veh, false, true));
+        std::vector<std::size_t> stages;
+        int exists_checks = 0;
+        for (int i = 0; i < 100; ++i) {
+            q.tick(0.05,
+                   [&](vise::NativeHandle) { ++exists_checks; return true; },
+                   [&](vise::NativeHandle, std::size_t stage,
+                       const tracker_logic::TrackerStripStageAction& act) {
+                       CHECK(!act.strip_trackers && !act.clear_theft_alarm && act.reassert_unlock);
+                       stages.push_back(stage);
+                   });
+        }
+        CHECK(q.empty());
+        CHECK(exists_checks == 2);
+        CHECK(stages.size() == 2u && stages[0] == 2u && stages[1] == 3u);
+    }
+
+    // 5. Invalidated entity is pruned immediately on due stage without firing callback.
+    {
+        tracker_logic::TrackerStripQueue q;
+        const auto veh = make_handle(30u);
+        CHECK(q.enqueue(veh, true, true));
+        bool alive = true;
+        int fired = 0;
+        q.tick(0.15, [&](vise::NativeHandle) { return alive; },
+               [&](vise::NativeHandle, std::size_t, const tracker_logic::TrackerStripStageAction&) { ++fired; });
+        CHECK(fired == 1 && q.size() == 1u);
+        alive = false;
+        q.tick(0.20, [&](vise::NativeHandle) { return alive; },
+               [&](vise::NativeHandle, std::size_t, const tracker_logic::TrackerStripStageAction&) { ++fired; });
+        q.tick(0.20, [&](vise::NativeHandle) { return alive; },
+               [&](vise::NativeHandle, std::size_t, const tracker_logic::TrackerStripStageAction&) { ++fired; });
+        CHECK(fired == 1 && q.empty());
+    }
+
+    // 6. Bounded capacity (16) + deduplication/refresh + oldest-first eviction.
+    {
+        tracker_logic::TrackerStripQueue q;
+        for (uint64_t id = 1u; id <= 16u; ++id) {
+            CHECK(q.enqueue(make_handle(id), true, true));
+        }
+        CHECK(q.size() == tracker_logic::kMaxTrackerStripJobs);
+        // Refresh handle 1 so it moves to the newest slot; handle 2 becomes oldest.
+        q.tick(0.10, [](vise::NativeHandle) { return true; },
+               [](vise::NativeHandle, std::size_t, const tracker_logic::TrackerStripStageAction&) {});
+        CHECK(q.enqueue(make_handle(1u), true, false));
+        CHECK(q.size() == tracker_logic::kMaxTrackerStripJobs);
+        CHECK(q.jobs().back().vehicle.lo == 1u);
+        CHECK(q.jobs().back().elapsed_sec == 0.0);
+        CHECK(!q.jobs().back().reassert_unlock);
+
+        // Overflow by 2 evicts handles 2 and 3, keeping refreshed handle 1.
+        CHECK(q.enqueue(make_handle(17u), true, true));
+        CHECK(q.enqueue(make_handle(18u), true, true));
+        CHECK(q.size() == tracker_logic::kMaxTrackerStripJobs);
+        CHECK(q.jobs().front().vehicle.lo == 4u);
+        CHECK(!q.remove(make_handle(2u)));
+        CHECK(q.remove(make_handle(1u)));
+        CHECK(q.size() == tracker_logic::kMaxTrackerStripJobs - 1u);
+        q.clear();
+        CHECK(q.empty());
+    }
+
+    // 7. Non-finite/negative dt ignored; giant hitch frame clamped to a single stage.
+    {
+        tracker_logic::TrackerStripQueue q;
+        const auto veh = make_handle(40u);
+        CHECK(q.enqueue(veh, true, true));
+        int fired = 0;
+        const double bad_dts[] = {0.0, -0.5, std::numeric_limits<double>::quiet_NaN(),
+                                  std::numeric_limits<double>::infinity()};
+        for (double bad : bad_dts) {
+            q.tick(bad, [](vise::NativeHandle) { return true; },
+                   [&](vise::NativeHandle, std::size_t, const tracker_logic::TrackerStripStageAction&) { ++fired; });
+        }
+        CHECK(fired == 0 && q.size() == 1u && q.jobs()[0].elapsed_sec == 0.0);
+
+        q.tick(10.0, [](vise::NativeHandle) { return true; },
+               [&](vise::NativeHandle, std::size_t stage, const tracker_logic::TrackerStripStageAction&) {
+                   CHECK(stage == 0u);
+                   ++fired;
+               });
+        CHECK(fired == 1 && q.size() == 1u && q.jobs()[0].next_stage == 1u);
+        CHECK(q.jobs()[0].elapsed_sec <= tracker_logic::kMaxTrackerStripTickStepSec + 1e-9);
+    }
+
+    // 8. Simplified Chinese translations exist for the new Spawn Options tracker toggle.
+    {
+        MenuI18n i18n;
+        CHECK(i18n.set_language("zh-CN"));
+        CHECK(i18n.translate("Remove Trackers on Spawn") == "刷车自动拆除追踪器");
+        const auto desc = i18n.translate(
+            "Automatically strips anti-theft trackers and clears stolen/alarm state on spawned vehicles.");
+        CHECK(desc != "Automatically strips anti-theft trackers and clears stolen/alarm state on spawned vehicles.");
+    }
+}
+
 int main() {
     {
         ScopedTempDir fixture("addon_profiles");
@@ -5140,6 +5313,7 @@ int main() {
     test_row_key_bindings_portable();
     test_menu_banner_geometry_and_theme_colors();
     test_menu_chrome_studio();
+    test_vehicle_tracker_strip_logic();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);
