@@ -243,6 +243,7 @@ struct MenuRow {
     std::function<void(float)> on_float;
     std::function<void(int)> on_choice;
     std::function<void(const std::string&)> on_text_submit;
+    std::string search_aliases;
 };
 
 struct MenuPage {
@@ -256,6 +257,10 @@ struct MenuPage {
     bool bindable = true;
     bool show_preview_status = false;
 };
+
+// Translate a fresh snapshot, never the trainer state or callback arguments.
+// This is also the audit boundary for composed labels and search aliases.
+void localize_menu_page(MenuPage& page, const MenuI18n& i18n);
 
 // Gives every row of a freshly built (still English) page its stable id.
 inline void assign_menu_row_ids(MenuPage& page, std::string_view page_id) {
