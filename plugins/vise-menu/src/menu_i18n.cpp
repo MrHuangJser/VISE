@@ -356,7 +356,7 @@ const std::unordered_map<std::string_view, std::string_view>& builtin_zh_cn_tabl
         {"OCEAN & WATER", "海洋与水体"},
         {"VISUAL FX / POSTFX", "视觉特效 / 后期滤镜"},
         {"TRAFFIC & POPULATION", "交通与人口密度"},
-        {"ZONES & PATHFIND", "区域与导航路径"},
+        {"ZONES & PATHFIND", "区域与道路导航"},
         {"MISC & RADIO", "杂项与电台"},
         {"AUDIO & RADIO", "音频与电台"},
         {"LIVE DIAGNOSTICS", "实时诊断信息"},
@@ -456,7 +456,7 @@ const std::unordered_map<std::string_view, std::string_view>& builtin_zh_cn_tabl
         {"REMOVE VERIFIED MOD PARTS", "卸载已验证改装件"},
         {"SLOT INSPECTION", "槽位检查"},
         {"SPAWN OPTIONS", "刷车选项"},
-        {"CUSTOMIZATION SUBMENUS", "外观与改装子菜单"},
+        {"CUSTOMIZATION SUBMENUS", "自定义外观"},
         {"GROOMING & APPEARANCE", "角色清洁与表情"},
         {"OUTFITS & SNAPSHOTS", "服装与快照"},
         {"BECOME LIVE NPCS", "变身附近 NPC"},
@@ -480,9 +480,9 @@ const std::unordered_map<std::string_view, std::string_view>& builtin_zh_cn_tabl
         {"NO RECENT SPAWNS YET", "暂无最近刷车记录"},
         {"DANGER ZONE", "危险操作"},
         {"FEATURED PRESETS", "精选预设"},
-        {"ROAD & PATHFIND UTILITIES", "道路与导航工具"},
-        {"LIVE LOCATION & ROAD TELEMETRY", "实时位置与道路遥测"},
-        {"MAP ZONE & QUICK POPULATION", "地图区域与人口快捷设置"},
+        {"ROAD & PATHFIND UTILITIES", "道路传送"},
+        {"LIVE LOCATION & ROAD TELEMETRY", "实时位置与道路信息"},
+        {"MAP ZONE & QUICK POPULATION", "地图区域与人车密度"},
         {"SEARCH ALL LOCATIONS", "搜索所有地点"},
         {"NPC CATEGORIES", "NPC 分类"},
         {"NPC INSPECTOR", "NPC 检查器"},
@@ -741,8 +741,8 @@ const std::unordered_map<std::string_view, std::string_view>& builtin_zh_cn_tabl
         {"Go Forward Now", "立即向前瞬移"},
         {"Teleport Up (m)", "向上瞬移距离（米）"},
         {"Go Up Now", "立即向上瞬移"},
-        {"Teleport to Nearest Road", "传送到最近道路"},
-        {"Teleport to Safe Sidewalk", "传送到安全人行道"},
+        {"Teleport to Nearest Road", "传送到最近的道路"},
+        {"Teleport to Safe Sidewalk", "传送到安全的人行道"},
         {"Teleport to Space (4000m)", "传送到高空 (4000米)"},
         {"Saved Bookmarks", "自定义书签"},
         {"Saved Locations", "已存地点"},
@@ -789,15 +789,15 @@ const std::unordered_map<std::string_view, std::string_view>& builtin_zh_cn_tabl
         {"Ocean & Water", "海洋与水体"},
         {"Visual FX / PostFX", "视觉特效 / 后期滤镜"},
         {"Traffic & Population", "交通与人口密度"},
-        {"Zones & Pathfind", "区域与导航"},
+        {"Zones & Pathfind", "区域与道路导航"},
         {"Freeze Time", "冻结游戏时间"},
         {"Freeze World Time", "冻结世界时间"},
         {"Clock Speed", "时间流逝倍率"},
         {"Time Scale / Slow-Mo", "时间缩放 / 慢动作"},
         {"Slow-Motion Preset", "慢动作预设"},
         {"Blackout / Disable Far Lights", "全城停电 / 关闭远景灯光"},
-        {"Traffic Density Multiplier", "交通车流密度"},
-        {"Ped Crowd Density Multiplier", "行人人群密度"},
+        {"Traffic Density Multiplier", "车流密度倍率"},
+        {"Ped Crowd Density Multiplier", "行人密度倍率"},
         {"Parked Vehicle Density", "停放车辆密度"},
         {"Scenario Ped Density", "场景行人密度"},
         {"Ghost Town Mode (0x Traffic & Peds)", "空城模式（零车流与行人）"},
@@ -841,7 +841,7 @@ const std::unordered_map<std::string_view, std::string_view>& builtin_zh_cn_tabl
         {"DRAG", "直线"},
         {"LIFT", "越野"},
         {"RESET", "重置"},
-        {"TUNING", "调校"},
+        {"TUNING", "参数微调"},
         {"Not in a vehicle", "当前未在载具中"},
         {"Handling & stance reset to stock", "载具操控与姿态已恢复原厂"},
         {"Drift Mode ON", "漂移模式已开启"},
@@ -885,10 +885,22 @@ const std::unordered_map<std::string_view, std::string_view>& builtin_zh_cn_tabl
         {"Press a key to bind", "请按下要绑定的按键"},
         {"Press a key or Ctrl/Alt/Shift + key | Del: Remove binding | Esc: Cancel", "请按下按键或 Ctrl/Alt/Shift 组合键 | Del: 移除绑定 | Esc: 取消"},
     };
+    static constexpr BuiltinEntry kExtraEntries[] = {
+#include "menu_zh_extra.inl"
+    };
+    static constexpr BuiltinEntry kPropEntries[] = {
+#include "menu_zh_props.inl"
+    };
     static const auto kTable = []() {
         std::unordered_map<std::string_view, std::string_view> t;
-        t.reserve(std::size(kBaseEntries) * 2u);
+        t.reserve((std::size(kBaseEntries) + std::size(kExtraEntries) + std::size(kPropEntries)) * 2u);
         for (const auto& e : kBaseEntries) {
+            t.emplace(e.key, e.value);
+        }
+        for (const auto& e : kExtraEntries) {
+            t.emplace(e.key, e.value);
+        }
+        for (const auto& e : kPropEntries) {
             t.emplace(e.key, e.value);
         }
         return t;

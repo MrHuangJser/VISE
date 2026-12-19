@@ -33,6 +33,8 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <cstdlib>
+#include <set>
 #include <vector>
 
 namespace {
@@ -12996,6 +12998,250 @@ void test_handling_submenu_and_i18n_ui_rendering() {
     CHECK(switched_zh);
     CHECK(ui.settings().language == "zh-CN");
     CHECK(global_menu_i18n().language() == "zh-CN");
+    {
+        trainer.set_wardrobe_show_all_genders(true);
+        trainer.set_ped_show_all_models(true);
+#ifdef _WIN32
+        char* report_path = nullptr;
+        size_t path_size = 0;
+        _dupenv_s(&report_path, &path_size, "VISE_ZH_AUDIT");
+        const std::string path = report_path ? report_path : "";
+        std::free(report_path);
+#else
+        const auto* env = std::getenv("VISE_ZH_AUDIT");
+        const std::string path = env ? env : "";
+#endif
+        std::ofstream out;
+        if (!path.empty()) {
+            out.open(path, std::ios::binary);
+            CHECK(out.good());
+        }
+        std::set<std::string> visited;
+        std::vector<std::string> ids = {
+            "main", "self", "self_protagonist", "self_criminal_profile", "self_relationship",
+            "self_bodyguards", "bg_spawn_hub", "bg_spawn_quick", "bg_spawn_all", "self_scenarios",
+            "self_scen_all", "self_animations", "self_anim_favorites", "self_anim_all", "self_core_stats",
+            "wanted", "wanted_record", "vehicle", "veh_mods", "veh_extras",
+            "veh_handling", "veh_spawner", "veh_favorites", "veh_recent", "veh_search",
+            "veh_presets", "veh_spawn_opts", "weapon", "weap_loadouts", "weap_give",
+            "teleport", "tp_presets", "tp_pois", "tp_poi_all", "tp_saved_locations",
+            "tp_saved", "tp_bookmarks", "tp_saved_delete", "camera", "camera_freecam",
+            "world", "world_missions", "world_missions_verified", "world_missions_all", "world_carry",
+            "world_zones", "world_audio", "world_weather", "world_water", "world_fx",
+            "world_pop", "world_time", "luau_scripts", "luau_examples", "extensions",
+            "misc", "misc_diagnostics", "loadouts", "loadouts_delete", "settings",
+            "settings_diagnostics", "settings_perf", "obj_spawner", "obj_verified", "obj_live",
+            "obj_manage", "wardrobe_models", "model_changer", "model_quick_picks", "model_all",
+            "model_nearby", "model_verified", "model_live", "wardrobe_customizer", "wardrobe_clothing",
+            "wardrobe_hair_body", "wardrobe_all", "wardrobe_catalog", "wardrobe_strip",
+        };
+        for (auto x : {"model_nearby_act_0","obj_inspect_0","ext_empty"}) ids.emplace_back(x);
+        auto clean = [](std::string value) {
+            for (char& c : value) if(c == '\t' || c == '\n' || c == '\r') c = ' ';
+            return value;
+        };
+        for (std::size_t j=0;j<ids.size() && j<20000;++j) {
+            const auto id=ids[j];
+            if (!visited.insert(id).second) continue;
+            const auto before=trainer.build_page(id);
+            auto after=before;
+            localize_menu_page(after, global_menu_i18n());
+            CHECK(before.id == after.id);
+            CHECK(before.rows.size() == after.rows.size());
+            if (id == "world_zones") CHECK(after.rows.size() == 15);
+            if (id == "wardrobe_all") CHECK(after.rows.size() >= wardrobe_catalog::kWardrobeItems.size());
+            if (id == "model_all") CHECK(after.rows.size() >= ped_catalog::kPedCatalog.size());
+            if (id == "tp_poi_all") CHECK(after.rows.size() == kWorldPoiCatalog.size());
+            auto record=[&](int n,const char* field,const std::string& a,const std::string& b) {
+                if (!a.empty()) CHECK(!b.empty());
+                const std::string_view kind(field);
+                // Catalogue labels may be proper nouns, raw IDs or player-supplied names.
+                // All help text, input prompts and built-in titles must pass translation.
+                if (!a.empty() && (kind == "desc" || kind == "input" || kind == "subtitle" ||
+                    (id == "world_zones" && (kind == "label" || kind == "right"))) &&
+                    a.find_first_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") != std::string::npos) {
+                    if (std::none_of(b.begin(), b.end(), [](unsigned char c) { return c >= 0xE0; })) {
+                        std::fprintf(stderr, "Unlocalized field: %s #%d %s: %s\n",id.c_str(),n,field,a.c_str());
+                        CHECK(false);
+                    }
+                }
+                if (out.is_open() && !a.empty()) out<<id<<'\t'<<n<<'\t'<<field<<'\t'<<clean(a)<<'\t'<<clean(b)<<'\n';
+            };
+            record(-1,"id",id,before.id);
+            record(-1,"subtitle",before.subtitle,after.subtitle);
+            for (std::size_t k=0;k<before.rows.size();++k) {
+                const auto& a=before.rows[k];
+                const auto& b=after.rows[k];
+                CHECK(a.target_menu == b.target_menu);
+                CHECK(a.input_initial == b.input_initial);
+                CHECK(a.choices.size() == b.choices.size());
+                if (a.label != b.label) CHECK(b.search_aliases.starts_with(a.label));
+                if(!a.target_menu.empty()) ids.push_back(a.target_menu);
+                record(int(k),"label",a.label,b.label);
+                record(int(k),"desc",a.description,b.description);
+                record(int(k),"right",a.right_text,b.right_text);
+                record(int(k),"input",a.input_prompt,b.input_prompt);
+                for (std::size_t x=0;x<a.choices.size();++x) record(int(k),"choice",a.choices[x],b.choices[x]);
+            }
+        }
+        CHECK(ids.size() < 20000);
+        CHECK(visited.size() >= 316);
+        const auto& zh = global_menu_i18n();
+        CHECK(zh.translate("Current Area / Region") == "当前位置／区域");
+        CHECK(zh.translate("Vice Beach / Keys") == "罪城海滩／群岛");
+        CHECK(zh.translate("Off Road | N/A") == "不在道路上 · 无数据");
+        CHECK(zh.translate("On Road | N/A") == "在道路上 · 无数据");
+        CHECK(zh.translate("On Road | 45 MPH") == "在道路上 · 45 英里/小时");
+        CHECK(zh.translate("Off Road | 0 MPH") == "不在道路上 · 0 英里/小时");
+        CHECK(zh.translate("0x1234ABCD") == "0x1234ABCD");
+        CHECK(zh.translate_in("en","On Road | 45 MPH") == "On Road | 45 MPH");
+        CHECK(zh.translate("Weather: Drizzle") == "天气：毛毛雨");
+        CHECK(zh.translate("No safe ped coord found nearby") == "附近没有安全的落脚点");
+        CHECK(zh.translate("Current Street Hash") == "当前街道哈希值");
+        CHECK(zh.translate("Pausemap Zone Override") == "覆盖暂停菜单地图区域");
+
+        // Enforce 100% zh-CN coverage with zero leftover untranslated English words across all 4,774 Prop Catalog rows.
+        {
+            const auto is_allowed_prop_ascii = [](std::string_view tok) -> bool {
+                if (tok.empty()) return true;
+                // Pure variant codes like 01A, 02B, 15A, 01Aa, 2A, 00.
+                if (tok[0] >= '0' && tok[0] <= '9') {
+                    std::size_t idx = 0;
+                    while (idx < tok.size() && tok[idx] >= '0' && tok[idx] <= '9') ++idx;
+                    if (tok.size() - idx <= 2) {
+                        bool ok = true;
+                        for (; idx < tok.size(); ++idx) {
+                            const char c = tok[idx];
+                            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) { ok = false; break; }
+                        }
+                        if (ok) return true;
+                    }
+                }
+                // Explicit technical / brand / measurement / variant-letter whitelist only.
+                static constexpr std::string_view kAllowed[] = {
+                    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+                    "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+                    "AC", "AM", "ATM", "ATV", "AV", "BBQ", "BMX", "CCTV", "CD", "CO2",
+                    "CPU", "Ctrl", "DC", "DJ", "DVD", "EU", "FM", "FPS", "GPS", "GT",
+                    "HD", "HDMI", "HP", "HVAC", "ID", "IPA", "LED", "LP", "LPG", "LTD",
+                    "MP3", "PC", "PVC", "RFID", "RV", "SOS", "SUV", "TV", "UK", "US",
+                    "USA", "USB", "UV", "VC", "VIP", "VR", "WC", "WiFi", "Wi", "Fi",
+                    "XL", "XXL", "XS", "ABI", "Dodo",
+                    "A1", "B1", "C1", "C3", "D1", "D2", "E1", "F1", "G1", "G2", "G3", "N1",
+                    "BK04", "DS08", "DS13", "MAR03", "NM01", "SB07", "SJ152", "SN42", "TW2", "TW10", "LOLR4",
+                    "V8", "3D", "4K", "5G",
+                };
+                for (std::string_view ok : kAllowed) {
+                    if (tok == ok) return true;
+                }
+                return false;
+            };
+            std::vector<std::string> prop_pages = {"obj_all", "obj_pictures"};
+            for (int gi = 0; gi < 19; ++gi) prop_pages.push_back("obj_group_" + std::to_string(gi));
+            std::size_t prop_rows_checked = 0;
+            std::size_t prop_failures = 0;
+            for (const auto& pid : prop_pages) {
+                auto page = trainer.build_page(pid);
+                localize_menu_page(page, zh);
+                for (std::size_t r = 0; r < page.rows.size(); ++r) {
+                    const auto& row = page.rows[r];
+                    if (row.kind != RowKind::Action) continue;
+                    if (pid == "obj_all") ++prop_rows_checked;
+                    const std::string& lbl = row.label;
+                    const bool has_cjk = std::any_of(lbl.begin(), lbl.end(),
+                        [](unsigned char c) { return c >= 0xE0; });
+                    if (!has_cjk) {
+                        if (prop_failures < 40) {
+                            std::fprintf(stderr, "Prop missing CJK: %s #%zu: %s\n", pid.c_str(), r, lbl.c_str());
+                        }
+                        ++prop_failures;
+                        CHECK(false);
+                        continue;
+                    }
+                    // Check every contiguous ASCII alphanumeric token in lbl.
+                    std::size_t pos = 0;
+                    while (pos < lbl.size()) {
+                        const auto uc = static_cast<unsigned char>(lbl[pos]);
+                        if ((uc >= 'A' && uc <= 'Z') || (uc >= 'a' && uc <= 'z') || (uc >= '0' && uc <= '9')) {
+                            const std::size_t start = pos;
+                            bool has_letter = false;
+                            while (pos < lbl.size()) {
+                                const auto c = static_cast<unsigned char>(lbl[pos]);
+                                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) { has_letter = true; ++pos; }
+                                else if (c >= '0' && c <= '9') { ++pos; }
+                                else break;
+                            }
+                            if (has_letter) {
+                                const std::string_view tok(lbl.data() + start, pos - start);
+                                if (!is_allowed_prop_ascii(tok)) {
+                                    if (prop_failures < 40) {
+                                        std::fprintf(stderr, "Prop leftover ASCII token '%.*s': %s #%zu: %s\n",
+                                                     int(tok.size()), tok.data(), pid.c_str(), r, lbl.c_str());
+                                    }
+                                    ++prop_failures;
+                                    CHECK(false);
+                                }
+                            }
+                        } else {
+                            ++pos;
+                        }
+                    }
+                }
+            }
+            CHECK(prop_rows_checked == 4774u);
+            std::fprintf(stderr, "prop catalog zh-CN audit: %zu rows, %zu failures\n", prop_rows_checked, prop_failures);
+        }
+        std::fprintf(stderr,"audit pages=%zu\n",visited.size());
+        trainer.set_wardrobe_show_all_genders(false);
+        trainer.set_ped_show_all_models(false);
+    }
+    const auto check_localized = [&](const std::string& id, bool catalogue) {
+        const auto page = trainer.build_page(id);
+        CHECK(!page.rows.empty());
+        auto check = [&](const std::string& value) {
+            if (value.find_first_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") == std::string::npos) return;
+            if (global_menu_i18n().translate(value) == value) {
+                std::fprintf(stderr, "Missing zh-CN %s: %s\n", id.c_str(), value.c_str());
+                CHECK(false);
+            }
+        };
+        check(page.subtitle);
+        for (const auto& row : page.rows) {
+            if (!catalogue || !row.on_activate) check(row.label);
+            check(row.description);
+            check(row.right_text);
+            check(row.input_prompt);
+            for (const auto& choice : row.choices) check(choice);
+        }
+    };
+    for (const auto* id : {"wardrobe_models","model_changer","model_nearby","model_live","wardrobe_customizer",
+                           "wardrobe_clothing","wardrobe_hair_body","wardrobe_catalog","wardrobe_strip",
+                           "model_quick_picks","model_verified"}) check_localized(id, false);
+    for (const auto* id : {"model_all","wardrobe_all"}) check_localized(id, true);
+    for (int i = 0; i < 9; ++i) check_localized("model_cat_" + std::to_string(i), true);
+    for (int i = 0; i < 43; ++i) check_localized("wardrobe_cat_" + std::to_string(i), true);
+    CHECK(global_menu_i18n().translate("RB+Left") == "RB+左");
+    CHECK(global_menu_i18n().translate("Restore Lucia") == "切换回露西娅");
+    CHECK(global_menu_i18n().translate("Model Changer (NPCs & Peds)") == "切换模型（人物与动物）");
+    CHECK(global_menu_i18n().translate("12.0m | HP 90") == "12.0 米 · 生命值 90");
+    CHECK(global_menu_i18n().translate("2319 peds") == "2319 个模型");
+    CHECK(global_menu_i18n().translate("12 peds") == "12 个模型");
+    CHECK(global_menu_i18n().translate("wardrobe.label.Brand Tank (Light Pink)") == "Brand 背心（浅粉色）");
+    CHECK(global_menu_i18n().translate_in("en", "Restore Lucia") == "Restore Lucia");
+    // Exercise actual page-builder fields, not just the item catalog.
+    for (const auto* id : {"weapon","weap_loadouts"}) {
+        const auto page = trainer.build_page(id);
+        CHECK(!page.rows.empty());
+        for (const auto& row : page.rows) {
+            for (const auto& value : {row.label, row.right_text, row.description}) {
+                if (value.find_first_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") == std::string::npos) continue;
+                if (global_menu_i18n().translate(value) == value) {
+                    std::fprintf(stderr, "Missing zh-CN: %s\n", value.c_str());
+                    CHECK(false);
+                }
+            }
+        }
+    }
     CHECK(std::string(ui.script_status_banner(ScriptTickStatus::Waiting)) ==
           "正在等待游戏脚本线程（操作暂未生效）");
 
