@@ -3095,6 +3095,25 @@ void test_menu_i18n_and_settings_language() {
     CHECK(i18n.translate("OFF") == "关");
     CHECK(i18n.translate("Recently Spawned Vehicles (5)") == "最近生成的载具 (5)");
     CHECK(i18n.translate("3 menus") == "3 个菜单");
+    CHECK(i18n.translate("4 Presets") == "4 个预设");
+    CHECK(i18n.translate("5 Weapons") == "5 件武器");
+    CHECK(i18n.translate("4 + Saved (6)") == "4 个预设 + 已存 6 件");
+    CHECK(i18n.translate("12.0m | HP 90") == "12.0 米 · 生命值 90");
+    CHECK(i18n.translate("2319 peds") == "2319 个模型");
+    CHECK(i18n.translate("On Road | 45 MPH") == "在道路上 · 45 英里/小时");
+    CHECK(i18n.translate("Off Road | N/A") == "不在道路上 · 无数据");
+    CHECK(i18n.translate("Damage Multiplier: 2.0x") == "伤害倍数：2.0x");
+    CHECK(i18n.translate("SAVED GARAGE (3 / 256)") == "我的车库 (3 / 256)");
+    CHECK(i18n.translate("STORY FLOW / CHAPTER 2") == "剧情流程 / 第 2 章");
+    CHECK(i18n.translate("CHAPTER 1 / Story") == "第 1 章 / 主线");
+    CHECK(i18n.translate("FLOW NODE 0x1234ABCD") == "剧情节点 0x1234ABCD");
+    CHECK(i18n.translate("NPC disguise active. Restore your original protagonist before saving.") == "当前处于 NPC 伪装状态，存档前请先恢复原始主角模型。");
+    CHECK(i18n.translate("prop.label.0m5") == "0.5米");
+    CHECK(i18n.translate("prop.label.16M3X5M9X7M5") == "16.3×5.9×7.5米");
+    CHECK(i18n.translate("prop.label.08M") == "08M");
+    CHECK(i18n.translate("prop.label.US24") == "24号国道");
+    CHECK(i18n.translate("prop.label.INT24") == "24号州际公路");
+    CHECK(i18n.translate("prop.label.Door 01A R") == "Door 01A（右）");
     CHECK(i18n.translate("Untranslated Custom Mod Label") == "Untranslated Custom Mod Label");
     CHECK(string_contains_cjk(i18n.collect_active_utf8_corpus()));
 

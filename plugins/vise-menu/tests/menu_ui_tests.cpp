@@ -12999,6 +12999,56 @@ void test_handling_submenu_and_i18n_ui_rendering() {
     CHECK(std::string(ui.script_status_banner(ScriptTickStatus::Waiting)) ==
           "正在等待游戏脚本线程（操作暂未生效）");
 
+    // Verify localize_menu_page, search_aliases, pinyin search, and veh_versions_ subtitle handling.
+    {
+        auto main_page = trainer.build_page("main");
+        auto loc_main = main_page;
+        localize_menu_page(loc_main, global_menu_i18n());
+        CHECK(loc_main.subtitle == "主菜单");
+        CHECK(loc_main.rows.size() == main_page.rows.size());
+        CHECK(!loc_main.rows.empty());
+        CHECK(loc_main.rows[0].label == "玩家选项");
+        CHECK(loc_main.rows[0].search_aliases.starts_with("Self Menu"));
+
+        MenuPage vers{};
+        vers.id = "veh_versions_test";
+        vers.subtitle = "Test Car (4)";
+        localize_menu_page(vers, global_menu_i18n());
+        CHECK(vers.subtitle.starts_with("原厂预设 · "));
+
+        // Verify pinyin alias attachment and search matching through MenuUi filter.
+        MenuPage pinyin_page{};
+        pinyin_page.id = "veh_pinyin_test";
+        pinyin_page.subtitle = "PINYIN TEST";
+        pinyin_page.searchable = true;
+        {
+            MenuRow r{};
+            r.kind = RowKind::Action;
+            r.label = "PISTOLS"; // translates to "手枪" -> pinyin "shouqiang sq"
+            pinyin_page.rows.push_back(std::move(r));
+            MenuRow r2{};
+            r2.kind = RowKind::Action;
+            r2.label = "MELEE"; // translates to "近战武器" -> pinyin "jinzhanwuqi jzwq"
+            pinyin_page.rows.push_back(std::move(r2));
+        }
+        auto loc_pinyin = pinyin_page;
+        localize_menu_page(loc_pinyin, global_menu_i18n());
+        CHECK(loc_pinyin.rows[0].label == "手枪");
+        CHECK(loc_pinyin.rows[0].search_aliases.find("shouqiang") != std::string::npos);
+
+        MenuUi search_ui;
+        search_ui.set_page_builder([pinyin_page](const std::string&) { return pinyin_page; });
+        search_ui.set_open(true);
+        search_ui.set_filter_text("shouqiang");
+        CHECK(search_ui.filtered_row_count() == 1);
+        search_ui.set_filter_text("jzwq");
+        CHECK(search_ui.filtered_row_count() == 1);
+        search_ui.set_filter_text("PISTOLS");
+        CHECK(search_ui.filtered_row_count() == 1);
+        search_ui.clear_filter();
+        CHECK(search_ui.filtered_row_count() == 2);
+    }
+
     // Headless render with mock DX12 fallback glyph provider verifying CJK lookup + AddImage emission.
     ImGuiContext* ctx = ImGui::CreateContext();
     CHECK(ctx != nullptr);
