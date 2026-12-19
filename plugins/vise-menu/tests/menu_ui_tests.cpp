@@ -13106,6 +13106,98 @@ void test_handling_submenu_and_i18n_ui_rendering() {
         CHECK(zh.translate("No safe ped coord found nearby") == "附近没有安全的落脚点");
         CHECK(zh.translate("Current Street Hash") == "当前街道哈希值");
         CHECK(zh.translate("Pausemap Zone Override") == "覆盖暂停菜单地图区域");
+
+        // Enforce 100% zh-CN coverage with zero leftover untranslated English words across all 4,774 Prop Catalog rows.
+        {
+            const auto is_allowed_prop_ascii = [](std::string_view tok) -> bool {
+                if (tok.empty()) return true;
+                // Pure variant codes like 01A, 02B, 15A, 01Aa, 2A, 00.
+                if (tok[0] >= '0' && tok[0] <= '9') {
+                    std::size_t idx = 0;
+                    while (idx < tok.size() && tok[idx] >= '0' && tok[idx] <= '9') ++idx;
+                    if (tok.size() - idx <= 2) {
+                        bool ok = true;
+                        for (; idx < tok.size(); ++idx) {
+                            const char c = tok[idx];
+                            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) { ok = false; break; }
+                        }
+                        if (ok) return true;
+                    }
+                }
+                // Explicit technical / brand / measurement / variant-letter whitelist only.
+                static constexpr std::string_view kAllowed[] = {
+                    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+                    "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+                    "AC", "AM", "ATM", "ATV", "AV", "BBQ", "BMX", "CCTV", "CD", "CO2",
+                    "CPU", "Ctrl", "DC", "DJ", "DVD", "EU", "FM", "FPS", "GPS", "GT",
+                    "HD", "HDMI", "HP", "HVAC", "ID", "IPA", "LED", "LP", "LPG", "LTD",
+                    "MP3", "PC", "PVC", "RFID", "RV", "SOS", "SUV", "TV", "UK", "US",
+                    "USA", "USB", "UV", "VC", "VIP", "VR", "WC", "WiFi", "Wi", "Fi",
+                    "XL", "XXL", "XS", "ABI", "Dodo",
+                    "A1", "B1", "C1", "C3", "D1", "D2", "E1", "F1", "G1", "G2", "G3", "N1",
+                    "BK04", "DS08", "DS13", "MAR03", "NM01", "SB07", "SJ152", "SN42", "TW2", "TW10", "LOLR4",
+                    "V8", "3D", "4K", "5G",
+                };
+                for (std::string_view ok : kAllowed) {
+                    if (tok == ok) return true;
+                }
+                return false;
+            };
+            std::vector<std::string> prop_pages = {"obj_all", "obj_pictures"};
+            for (int gi = 0; gi < 19; ++gi) prop_pages.push_back("obj_group_" + std::to_string(gi));
+            std::size_t prop_rows_checked = 0;
+            std::size_t prop_failures = 0;
+            for (const auto& pid : prop_pages) {
+                auto page = trainer.build_page(pid);
+                localize_menu_page(page, zh);
+                for (std::size_t r = 0; r < page.rows.size(); ++r) {
+                    const auto& row = page.rows[r];
+                    if (row.kind != RowKind::Action) continue;
+                    if (pid == "obj_all") ++prop_rows_checked;
+                    const std::string& lbl = row.label;
+                    const bool has_cjk = std::any_of(lbl.begin(), lbl.end(),
+                        [](unsigned char c) { return c >= 0xE0; });
+                    if (!has_cjk) {
+                        if (prop_failures < 40) {
+                            std::fprintf(stderr, "Prop missing CJK: %s #%zu: %s\n", pid.c_str(), r, lbl.c_str());
+                        }
+                        ++prop_failures;
+                        CHECK(false);
+                        continue;
+                    }
+                    // Check every contiguous ASCII alphanumeric token in lbl.
+                    std::size_t pos = 0;
+                    while (pos < lbl.size()) {
+                        const auto uc = static_cast<unsigned char>(lbl[pos]);
+                        if ((uc >= 'A' && uc <= 'Z') || (uc >= 'a' && uc <= 'z') || (uc >= '0' && uc <= '9')) {
+                            const std::size_t start = pos;
+                            bool has_letter = false;
+                            while (pos < lbl.size()) {
+                                const auto c = static_cast<unsigned char>(lbl[pos]);
+                                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) { has_letter = true; ++pos; }
+                                else if (c >= '0' && c <= '9') { ++pos; }
+                                else break;
+                            }
+                            if (has_letter) {
+                                const std::string_view tok(lbl.data() + start, pos - start);
+                                if (!is_allowed_prop_ascii(tok)) {
+                                    if (prop_failures < 40) {
+                                        std::fprintf(stderr, "Prop leftover ASCII token '%.*s': %s #%zu: %s\n",
+                                                     int(tok.size()), tok.data(), pid.c_str(), r, lbl.c_str());
+                                    }
+                                    ++prop_failures;
+                                    CHECK(false);
+                                }
+                            }
+                        } else {
+                            ++pos;
+                        }
+                    }
+                }
+            }
+            CHECK(prop_rows_checked == 4774u);
+            std::fprintf(stderr, "prop catalog zh-CN audit: %zu rows, %zu failures\n", prop_rows_checked, prop_failures);
+        }
         std::fprintf(stderr,"audit pages=%zu\n",visited.size());
         trainer.set_wardrobe_show_all_genders(false);
         trainer.set_ped_show_all_models(false);

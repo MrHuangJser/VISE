@@ -381,6 +381,7 @@ const std::unordered_map<std::string_view, std::string_view>& builtin_zh_cn_tabl
         {"RB+Left", "RB+左"}, {"LB+Left", "LB+左"}, {"LB+Right", "LB+右"},
         {"R1+Left", "R1+左"}, {"L1+Left", "L1+左"}, {"L1+Right", "L1+右"}, {"R1+Cross", "R1+叉键"},
 #include "menu_zh_extra.inl"
+#include "menu_zh_props.inl"
         // Wardrobe, model selection, badges, prompts and help text.
         {"Model Changer (NPCs & Peds)", "切换模型（人物与动物）"},
         {"2,319 categorized named peds (including Animals, Police, Gangs, Story), Become Nearest NPC, and safe Jason/Lucia restore.", "分类浏览 2,319 个模型，涵盖动物、警察、帮派成员和剧情角色。可变为最近的 NPC，也可切换回杰森或露西娅。"},
@@ -2703,6 +2704,286 @@ std::string zh_menu_fields(std::string_view key) {
         }
         return result;
     }
+    if (key.starts_with("prop.model.")) {
+        const auto& table = builtin_zh_cn_table();
+        if (const auto it = table.find(key); it != table.end()) {
+            return std::string(it->second);
+        }
+        return {};
+    }
+    constexpr V prop_prefix = "prop.label.";
+    if (key.starts_with(prop_prefix)) {
+        const auto& table = builtin_zh_cn_table();
+        const auto to_lower = [](V sv) {
+            std::string out(sv);
+            for (char& c : out) {
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+            }
+            return out;
+        };
+        const auto to_title = [](V sv) {
+            std::string out(sv);
+            for (std::size_t idx = 0; idx < out.size(); ++idx) {
+                char& c = out[idx];
+                if (idx == 0 && c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
+                else if (idx > 0 && c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+            }
+            return out;
+        };
+        const auto format_metric_dim = [&](V sv) -> std::string {
+            const std::string low = to_lower(sv);
+            if (low.find('m') == std::string::npos) return {};
+            bool has_digit = false;
+            for (char c : low) {
+                if (c >= '0' && c <= '9') has_digit = true;
+                else if (c != 'm' && c != 'x') return {};
+            }
+            if (!has_digit) return {};
+            // Reject single-segment leading-zero variant codes such as "08M" (next to "08N").
+            if (low.find('x') == std::string::npos && low.size() >= 3 && low[0] == '0' && low.back() == 'm') {
+                return {};
+            }
+            std::string formatted;
+            std::size_t start = 0;
+            while (start <= low.size()) {
+                const auto x = low.find('x', start);
+                const auto seg = V(low).substr(start, x == std::string::npos ? V::npos : x - start);
+                const auto mpos = seg.find('m');
+                if (mpos == V::npos || seg.find('m', mpos + 1) != V::npos) return {};
+                const auto whole = seg.substr(0, mpos);
+                const auto frac = seg.substr(mpos + 1);
+                if (whole.empty() && frac.empty()) return {};
+                if (!formatted.empty()) formatted += "×";
+                formatted += whole.empty() ? std::string("0") : std::string(whole);
+                if (!frac.empty()) {
+                    formatted += ".";
+                    formatted += frac;
+                }
+                if (x == std::string::npos) break;
+                start = x + 1;
+            }
+            formatted += "米";
+            return formatted;
+        };
+        const auto is_variant_code = [&](V sv) -> bool {
+            if (sv.empty() || !(sv[0] >= '0' && sv[0] <= '9')) return false;
+            if (!format_metric_dim(sv).empty()) return false;
+            std::size_t idx = 0;
+            while (idx < sv.size() && sv[idx] >= '0' && sv[idx] <= '9') ++idx;
+            if (sv.size() - idx > 2) return false;
+            for (; idx < sv.size(); ++idx) {
+                const char c = sv[idx];
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) return false;
+            }
+            return true;
+        };
+        const auto is_alpha_only = [](V sv) -> bool {
+            if (sv.empty()) return false;
+            for (char c : sv) {
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) return false;
+            }
+            return true;
+        };
+
+        std::vector<V> toks;
+        {
+            V rem = key.substr(prop_prefix.size());
+            while (!rem.empty()) {
+                while (!rem.empty() && rem.front() == ' ') rem.remove_prefix(1);
+                if (rem.empty()) break;
+                const auto sp = rem.find(' ');
+                toks.push_back(rem.substr(0, sp));
+                if (sp == V::npos) break;
+                rem.remove_prefix(sp + 1);
+            }
+        }
+        if (toks.empty()) return {};
+
+        std::vector<std::string> low_toks;
+        low_toks.reserve(toks.size());
+        bool directional_ctx = false;
+        for (V t : toks) {
+            auto low = to_lower(t);
+            if (low == "door" || low == "gate" || low == "fence" || low == "fencetech" ||
+                low == "barrier" || low == "window" || low == "curtain" || low == "shutter" ||
+                low == "stair" || low == "stairs" || low == "wall" || low == "railing" ||
+                low == "rail" || low == "cabinet" || low == "sofa" || low == "counter" ||
+                low == "ramp" || low == "sign" || low == "awning" || low == "hedge" ||
+                low == "bench" || low == "shelf" || low == "bridge" || low == "curb" ||
+                low == "kerb" || low == "guardrail" || low == "barricade" || low == "panel" ||
+                low == "frame" || low == "corner" || low == "blind" || low == "blinds" ||
+                low == "balcony" || low == "canopy" || low == "r") {
+                directional_ctx = true;
+            }
+            low_toks.push_back(std::move(low));
+        }
+
+        // Priority 1: Exact official base-title match ("prop.exact.<base>"), preserving trailing variant/side.
+        {
+            std::size_t base_end = toks.size();
+            std::string trailing_side;
+            std::vector<V> trailing_codes;
+            while (base_end > 0) {
+                const V t = toks[base_end - 1];
+                const auto& lt = low_toks[base_end - 1];
+                if (is_variant_code(t)) {
+                    trailing_codes.push_back(t);
+                    --base_end;
+                } else if (trailing_side.empty() && (lt == "l" || lt == "r") &&
+                           (directional_ctx || !trailing_codes.empty())) {
+                    trailing_side = (lt == "l") ? "（左）" : "（右）";
+                    --base_end;
+                } else {
+                    break;
+                }
+            }
+            if (base_end > 0) {
+                std::string base_key = "prop.exact.";
+                for (std::size_t i = 0; i < base_end; ++i) {
+                    if (i > 0) base_key.push_back(' ');
+                    base_key += low_toks[i];
+                }
+                if (const auto it = table.find(base_key); it != table.end()) {
+                    std::string out(it->second);
+                    out += trailing_side;
+                    for (auto rit = trailing_codes.rbegin(); rit != trailing_codes.rend(); ++rit) {
+                        out.push_back(' ');
+                        out.append(*rit);
+                    }
+                    return out;
+                }
+            }
+        }
+
+        const auto lookup_single = [&](std::size_t idx, std::string& out_val) -> bool {
+            const std::string& low = low_toks[idx];
+            if (const auto it = table.find("prop.word." + low); it != table.end()) {
+                out_val = std::string(it->second);
+                return true;
+            }
+            // Fallback to existing curated wardrobe / scene / poi dictionaries (TitleCase keys).
+            const std::string titled = to_title(toks[idx]);
+            for (V ns : {V("wardrobe.word."), V("scene.word."), V("poi.word.")}) {
+                if (const auto it = table.find(std::string(ns) + titled); it != table.end()) {
+                    out_val = std::string(it->second);
+                    return true;
+                }
+            }
+            // Singular fallback for simple English plurals.
+            if (low.size() >= 4 && low.back() == 's') {
+                std::string sing = low.substr(0, low.size() - 1);
+                if (const auto it = table.find("prop.word." + sing); it != table.end()) {
+                    out_val = std::string(it->second);
+                    return true;
+                }
+                if (low.ends_with("es") && low.size() >= 5) {
+                    sing = low.substr(0, low.size() - 2);
+                    if (const auto it = table.find("prop.word." + sing); it != table.end()) {
+                        out_val = std::string(it->second);
+                        return true;
+                    }
+                }
+                if (low.ends_with("ies") && low.size() >= 5) {
+                    sing = low.substr(0, low.size() - 3) + "y";
+                    if (const auto it = table.find("prop.word." + sing); it != table.end()) {
+                        out_val = std::string(it->second);
+                        return true;
+                    }
+                }
+            }
+            // Single-letter directional / size / variant suffixes.
+            if (low == "l") { out_val = directional_ctx ? "（左）" : "大号"; return true; }
+            if (low == "r") { out_val = "（右）"; return true; }
+            if (low == "m") { out_val = "中号"; return true; }
+            if (low == "s") { out_val = "小号"; return true; }
+            if (low == "w") { out_val = "宽版"; return true; }
+            if (low == "n") { out_val = "窄版"; return true; }
+            if (low == "a" || low == "b" || low == "c" || low == "d") {
+                out_val = " " + std::string(toks[idx]);
+                return true;
+            }
+            // Route / highway / numbered-noun splits (e.g. ramp1 -> 匝道1, us24 -> 24号国道).
+            {
+                std::size_t split = low.size();
+                while (split > 0 && low[split - 1] >= '0' && low[split - 1] <= '9') --split;
+                if (split > 0 && split < low.size() && is_alpha_only(V(low).substr(0, split))) {
+                    const V stem = V(low).substr(0, split);
+                    const V digits_part = V(low).substr(split);
+                    if (stem == "us") { out_val = std::string(digits_part) + "号国道"; return true; }
+                    if (stem == "sr") { out_val = std::string(digits_part) + "号州道"; return true; }
+                    if (stem == "int") { out_val = std::string(digits_part) + "号州际公路"; return true; }
+                    if (stem == "ky") { out_val = std::string(digits_part) + "号群岛公路"; return true; }
+                    if (const auto it = table.find("prop.word." + std::string(stem)); it != table.end()) {
+                        out_val = std::string(it->second) + std::string(digits_part);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        std::string out;
+        const auto append_piece = [&](std::string_view piece) {
+            if (piece.empty()) return;
+            const auto is_alnum_ascii = [](char c) {
+                return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+            };
+            if (!out.empty() && is_alnum_ascii(out.back()) && is_alnum_ascii(piece.front())) {
+                out.push_back(' ');
+            }
+            out.append(piece);
+        };
+        std::size_t i = 0;
+        while (i < toks.size()) {
+            if (auto dim = format_metric_dim(toks[i]); !dim.empty()) {
+                if (!out.empty() && out.back() != ' ') out.push_back(' ');
+                out += dim;
+                ++i;
+                continue;
+            }
+            if (is_variant_code(toks[i])) {
+                if (!out.empty() && out.back() != ' ') out.push_back(' ');
+                out.append(toks[i]);
+                ++i;
+                continue;
+            }
+            bool matched = false;
+            const std::size_t max_len = std::min<std::size_t>(4u, toks.size() - i);
+            for (std::size_t len = max_len; len >= 2u; --len) {
+                bool valid_window = true;
+                std::string phrase = "prop.word.";
+                for (std::size_t k = 0; k < len; ++k) {
+                    if (is_variant_code(toks[i + k]) || !format_metric_dim(toks[i + k]).empty()) {
+                        valid_window = false;
+                        break;
+                    }
+                    if (k > 0) phrase.push_back(' ');
+                    phrase += low_toks[i + k];
+                }
+                if (!valid_window) continue;
+                if (const auto it = table.find(phrase); it != table.end()) {
+                    append_piece(it->second);
+                    i += len;
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched) continue;
+
+            std::string single;
+            if (lookup_single(i, single)) {
+                append_piece(single);
+            } else {
+                if (!out.empty() && out.back() != ' ') out.push_back(' ');
+                out.append(toks[i]);
+            }
+            ++i;
+        }
+        // Trim any leading/trailing spaces produced by silenced prefix markers.
+        while (!out.empty() && out.front() == ' ') out.erase(out.begin());
+        while (!out.empty() && out.back() == ' ') out.pop_back();
+        return out;
+    }
     return {};
 }
 
@@ -3576,6 +3857,7 @@ std::string MenuI18n::collect_active_utf8_corpus() const {
         // Dynamic pattern glyphs used in translate_zh_cn_dynamic
         corpus += "最近生成的载具刷车器收藏管理已生成物体自定义预设书签已存地点配置脚本附近保镖莱昂尼达地标动作场景表情全部世界行人衣柜物品删除示例模组个菜单项界面语言已应用调校灯光分组车漆设置车牌安装卸载重载浏览并出分类一键重新辆满状态整备自动进清理旧无敌氮气加速追踪器改装件警笛远光污渍引擎耐久";
         corpus += "原厂预览图显示基础车型选择回车将“”第章主线角色任务联系人剧情流程节点活跃目录未命名我的车库搜索动物命名暂停力量体能专注均设为级训练等级实时生命值整数不可用该选项当前不在页面上绑定保留恢复冲突键也是热生效条件始终仅步行副方块移除进入检查注册状态原生表中刷新流式动作包动画未能播放存入转账特殊变体隐藏含扩展方案跳过排队重命名";
+        corpus += "×米左右中大小号宽窄版匝道国道州际公路（）";
     }
     if (const auto ov_it = overrides_.find(active_language_); ov_it != overrides_.end()) {
         for (const auto& [k, v] : ov_it->second.strings) {

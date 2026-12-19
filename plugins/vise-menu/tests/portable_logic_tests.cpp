@@ -3114,6 +3114,12 @@ void test_menu_i18n_and_settings_language() {
     CHECK(i18n.translate("STORY FLOW / CHAPTER 2") == "剧情流程 / 第 2 章");
     CHECK(i18n.translate("CHAPTER 1 / Story") == "第 1 章 / 主线");
     CHECK(i18n.translate("NPC disguise active. Restore your original protagonist before saving.") == "当前处于 NPC 伪装状态，存档前请先恢复原始主角模型。");
+    CHECK(i18n.translate("prop.label.Pool Cue 01A") == "台球杆 01A");
+    CHECK(i18n.translate("prop.label.Glass 01A") == "玻璃杯 01A");
+    CHECK(i18n.translate("prop.label.Door Bunker 01A R") == "地堡门 01A（右）");
+    CHECK(i18n.translate("prop.label.Door Ind 01A 16M3X5M9X7M5") == "工业门 01A 16.3×5.9×7.5米");
+    CHECK(i18n.translate("prop.label.Prefab Am Sign Ramp2 E1 08M") == "预制路标匝道2 E1型 08M");
+    CHECK(i18n.translate("prop.label.Flag Vice Dale County 01A") == "罪恶戴尔郡旗帜 01A");
     CHECK(i18n.translate("Self Menu") == "自定义玩家菜单");
     CHECK(i18n.translate("Handling & Stance") == "操控调校与姿态");
     CHECK(i18n.translate("ON") == "开");

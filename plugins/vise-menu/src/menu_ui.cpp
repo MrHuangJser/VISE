@@ -983,6 +983,9 @@ void localize_menu_page(MenuPage& page, const MenuI18n& i18n) {
                         i18n.language() == "zh-CN";
     const bool wardrobe_labels = (page.id == "wardrobe_all" || page.id.starts_with("wardrobe_cat_")) &&
                                  i18n.language() == "zh-CN";
+    const bool prop_labels = (page.id == "obj_all" || page.id == "obj_pictures" ||
+                              page.id.starts_with("obj_group_")) &&
+                             i18n.language() == "zh-CN";
     for (auto& row : page.rows) {
         if (!row.label.empty()) {
             const auto original = row.label;
@@ -996,6 +999,26 @@ void localize_menu_page(MenuPage& page, const MenuI18n& i18n) {
             if (wardrobe_labels && row.on_secondary && !original.starts_with("Item 0x") && !original.starts_with("Outfit 0x")) {
                 const auto translated = i18n.translate("wardrobe.label." + original);
                 if (translated != original) row.label = translated;
+            }
+            if (prop_labels && row.kind == RowKind::Action && original == row.label) {
+                std::string translated;
+                if (const auto slash = row.id.rfind('/'); slash != std::string::npos && slash + 1u < row.id.size()) {
+                    const std::string model_key = "prop.model." + row.id.substr(slash + 1u);
+                    const auto by_model = i18n.translate(model_key);
+                    if (by_model != model_key) {
+                        translated = by_model;
+                    }
+                }
+                if (translated.empty()) {
+                    const std::string label_key = "prop.label." + original;
+                    const auto by_label = i18n.translate(label_key);
+                    if (by_label != label_key) {
+                        translated = by_label;
+                    }
+                }
+                if (!translated.empty() && translated != original) {
+                    row.label = std::move(translated);
+                }
             }
             if (original != row.label) {
                 row.search_aliases = original;
