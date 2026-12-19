@@ -1479,6 +1479,7 @@ void Trainer::on_script_tick(double dt_seconds) {
         const auto h = addon_handle_;
         if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, h)) {
             remove_spawned_vehicle_blip(h);
+            tracker_strip_queue_.remove(h);
             if (handles_equal(last_spawned_veh_, h)) last_spawned_veh_ = {};
             if (handles_equal(last_veh_handle_, h)) last_veh_handle_ = {};
             addon_handle_ = {};
@@ -1493,6 +1494,7 @@ void Trainer::on_script_tick(double dt_seconds) {
     advance_protag_bring(ped);
     advance_live_dress_cleanup(ped);
     advance_vehicle_spawn(ped, dt);
+    advance_tracker_strip_jobs(dt);
     advance_weapon_acquire(ped, dt);
     advance_object_spawn(ped, dt);
     advance_ped_morph(ped, dt);
@@ -4673,14 +4675,15 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
     }
     if (pending_spawn_.phase == SpawnPhase::WaitingTaskResult &&
         pending_spawn_.result_vehicle.valid() &&
-        pending_spawn_.factory_preset != 0u &&
-        pending_spawn_.factory_preset_wait_ticks > 0) {
+        pending_spawn_.modkit_wait_ticks > 0) {
         if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, pending_spawn_.result_vehicle)) {
-            abort_spawn("Vehicle disappeared before preset could be applied");
+            abort_spawn(pending_spawn_.factory_preset != 0u
+                ? "Vehicle disappeared before preset could be applied"
+                : "Vehicle disappeared before setup could finish");
             return;
         }
-        --pending_spawn_.factory_preset_wait_ticks;
-        if (pending_spawn_.factory_preset_wait_ticks > 0) {
+        --pending_spawn_.modkit_wait_ticks;
+        if (pending_spawn_.modkit_wait_ticks > 0) {
             return;
         }
     } else if (!timing.poll(elapsed)) {
@@ -4725,6 +4728,7 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
             !handles_equal(previous, active_veh_after) &&
             inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, previous)) {
             remove_spawned_vehicle_blip(previous);
+            tracker_strip_queue_.remove(previous);
             ext.clear_vehicle_refs(previous);
             inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, previous, true, true);
             inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, previous);
@@ -4743,14 +4747,21 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
             }
             if (result == 0) return;
 
-            if (pending_spawn_.garage || pending_spawn_.factory_preset != 0u) {
+            bool wait_for_modkit = (pending_spawn_.factory_preset != 0u);
+            if (!wait_for_modkit) {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                const bool want_seat = pending_spawn_.addon_seat.value_or(vehicle_.spawn_inside);
+                wait_for_modkit = want_seat && vehicle_.remove_trackers_on_spawn;
+            }
+            if (pending_spawn_.garage || wait_for_modkit) {
                 pending_spawn_.result_vehicle = found;
                 inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, found, true, true);
-                if (pending_spawn_.factory_preset != 0u) {
-                    // GTA VI 1.0.2.1 populates default vehicle modkit/parts over the first
-                    // few script ticks after pool creation, overwriting presets applied on
-                    // frame 0. Wait 4 ticks before invoking APPLY_VEHICLE_PRESET_BY_HASH.
-                    pending_spawn_.factory_preset_wait_ticks = 4;
+                if (wait_for_modkit) {
+                    // GTA VI 1.0.2.1 populates default vehicle modkit/parts (including anti-theft
+                    // trackers) over the first few script ticks after pool creation. Wait 4 ticks
+                    // before applying presets or warping the player in so default parts neither
+                    // overwrite presets nor trigger a tracker ping on entry.
+                    pending_spawn_.modkit_wait_ticks = 4;
                     return;
                 }
             }
@@ -4765,6 +4776,7 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
 
         bool spawn_inside = true;
         bool unlock_spawn = true;
+        bool remove_trackers = true;
         bool delete_prev = true;
         bool spawn_upgraded = false;
         bool spawn_god = false;
@@ -4773,6 +4785,7 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
             std::lock_guard<std::mutex> lk(state_mutex_);
             spawn_inside = pending_spawn_.addon_seat.value_or(vehicle_.spawn_inside);
             unlock_spawn = vehicle_.unlock_on_spawn;
+            remove_trackers = vehicle_.remove_trackers_on_spawn;
             delete_prev = !pending_spawn_.addon_seat.has_value() && vehicle_.delete_previous_spawn;
             spawn_upgraded = vehicle_.spawn_upgraded;
             spawn_god = vehicle_.spawn_godmode;
@@ -4793,6 +4806,10 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
                 abort_spawn("Could not apply vehicle preset: " + pending_spawn_.display_name);
                 return;
             }
+        }
+        if (remove_trackers) {
+            (void)scarlett::remove_vehicle_trackers(inv_, found);
+            scarlett::clear_vehicle_theft_and_alarm_state(inv_, found);
         }
         if (unlock_spawn) {
             scarlett::unlock_and_clear_hotwire(inv_, found);
@@ -4879,6 +4896,9 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
             addon_hash_ = pending_spawn_.model_hash;
         }
         last_spawned_veh_ = found;
+        if (remove_trackers || unlock_spawn) {
+            tracker_strip_queue_.enqueue(found, remove_trackers, unlock_spawn);
+        }
         if (tag_blip) {
             attach_spawned_vehicle_blip(found);
         }
@@ -4906,6 +4926,29 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
             abort_spawn(spawn_message("Spawned "));
         }
     }
+}
+
+void Trainer::advance_tracker_strip_jobs(double dt) {
+    if (!inv_.ready() || tracker_strip_queue_.empty()) {
+        return;
+    }
+    tracker_strip_queue_.tick(
+        dt,
+        [this](vise::NativeHandle veh) {
+            return veh.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, veh);
+        },
+        [this](vise::NativeHandle veh, std::size_t /*stage*/,
+               const tracker_logic::TrackerStripStageAction& action) {
+            if (action.strip_trackers) {
+                (void)scarlett::remove_vehicle_trackers(inv_, veh);
+            }
+            if (action.clear_theft_alarm) {
+                scarlett::clear_vehicle_theft_and_alarm_state(inv_, veh);
+            }
+            if (action.reassert_unlock) {
+                scarlett::unlock_and_clear_hotwire(inv_, veh);
+            }
+        });
 }
 
 void Trainer::begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
@@ -7740,6 +7783,7 @@ void Trainer::shutdown_restore() {
         carry_rt_ = {};
         bookmark_blips_.clear();
         spawned_vehicle_blips_.clear();
+        tracker_strip_queue_.clear();
         pending_bg_spawn_ = {};
         pending_obj_spawn_ = {};
         pending_ped_morph_ = {};
@@ -7792,6 +7836,7 @@ void Trainer::shutdown_restore() {
     }
 
     discard_unfinished_garage_spawn();
+    tracker_strip_queue_.clear();
     if (pending_spawn_.phase != SpawnPhase::Idle && pending_spawn_.model_hash != 0u) {
         inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, pending_spawn_.model_hash);
         pending_spawn_ = {};
@@ -10972,9 +11017,23 @@ MenuPage Trainer::build_vehicle_page() {
                     notify("No empty vehicle within 75m");
                     return;
                 }
+                bool strip_trackers = true;
+                bool unlock_spawn = true;
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    strip_trackers = vehicle_.remove_trackers_on_spawn;
+                    unlock_spawn = vehicle_.unlock_on_spawn;
+                }
+                if (strip_trackers) {
+                    (void)scarlett::remove_vehicle_trackers(inv_, veh);
+                    scarlett::clear_vehicle_theft_and_alarm_state(inv_, veh);
+                }
                 scarlett::unlock_and_clear_hotwire(inv_, veh);
                 inv_.call<void>(natives::hash::TASK_WARP_PED_INTO_VEHICLE, ped, veh, static_cast<int32_t>(-1));
                 inv_.call<void>(natives::hash::SET_VEHICLE_ENGINE_ON, veh, true, true, false);
+                if (strip_trackers || unlock_spawn) {
+                    tracker_strip_queue_.enqueue(veh, strip_trackers, unlock_spawn);
+                }
                 notify("Warped into nearest vehicle");
             });
         }));
@@ -11555,13 +11614,13 @@ MenuPage Trainer::build_vehicle_mods_page() {
                     notify("Not in a vehicle");
                     return;
                 }
-                const uint32_t active = inv_.call<uint32_t>(
-                    natives::hash::GET_CURRENT_MOD_ITEM_IN_SLOT, veh, scarlett::kTrackerSlotHash);
-                if (active == 0u || active == 0xFFFFFFFFu) {
+                uint32_t active = 0u;
+                const int detected = scarlett::remove_vehicle_trackers(inv_, veh, &active);
+                scarlett::clear_vehicle_theft_and_alarm_state(inv_, veh);
+                if (detected <= 0 || active == 0u) {
                     notify("No tracker installed in TRACKER slot");
                     return;
                 }
-                inv_.call<void>(natives::hash::SET_VEHICLE_MOD_REMOVE, veh, active);
                 const char* known = scarlett::mod_part_name_from_hash(active);
                 char buf[96]{};
                 std::snprintf(buf, sizeof(buf), "Removed tracker: %s (0x%08X)",
@@ -12696,6 +12755,12 @@ MenuPage Trainer::build_vehicle_spawn_opts_page() {
 
     p.rows.push_back(make_toggle("Unlock & Clear Hotwire", "Automatically unlocks doors and disables hotwire lock on spawn.",
         vst.unlock_on_spawn, [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.unlock_on_spawn = v; }));
+
+    p.rows.push_back(make_toggle(
+        "Remove Trackers on Spawn",
+        "Automatically strips anti-theft trackers and clears stolen/alarm state on spawned vehicles.",
+        vst.remove_trackers_on_spawn,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.remove_trackers_on_spawn = v; }));
 
     p.rows.push_back(make_toggle("Spawn Godmode", "Makes newly spawned vehicles invincible with bulletproof tyres.",
         vst.spawn_godmode, [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.spawn_godmode = v; }));

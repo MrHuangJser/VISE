@@ -31,6 +31,7 @@
 #include "training_levels.hpp"
 #include "vehicle_favorites.hpp"
 #include "vehicle_spawn_timing.hpp"
+#include "vehicle_tracker_logic.hpp"
 #include "vehicle_handling.hpp"
 #include "hover_preview.hpp"
 #include "wardrobe_catalog_data.hpp"
@@ -829,6 +830,7 @@ private:
     struct VehicleState {
         bool spawn_inside = true;
         bool unlock_on_spawn = true;
+        bool remove_trackers_on_spawn = true;
         bool delete_previous_spawn = true;
         bool spawn_upgraded = false;
         bool spawn_godmode = false;
@@ -1048,7 +1050,7 @@ private:
         bool waiting_for_task_token = false;
         std::optional<VehiclePreset> preset_to_apply;
         uint32_t factory_preset = 0u;
-        int factory_preset_wait_ticks = 0;
+        int modkit_wait_ticks = 0;
         std::optional<GarageRestore> garage;
     };
 
@@ -1326,6 +1328,7 @@ private:
     void configure_bodyguard(vise::NativeHandle player_ped, vise::NativeHandle guard_ped);
     void advance_bodyguard_spawn(vise::NativeHandle ped, double dt);
     void advance_vehicle_spawn(vise::NativeHandle ped, double dt);
+    void advance_tracker_strip_jobs(double dt);
     void advance_weapon_acquire(vise::NativeHandle ped, double dt);
     [[nodiscard]] bool release_pending_weapon();
     void park_live_async_tasks() noexcept;
@@ -1804,6 +1807,7 @@ private:
     double next_law_pursuers_poll_ = 0.0;
 
     AsyncVehicleSpawn pending_spawn_{};
+    tracker_logic::TrackerStripQueue tracker_strip_queue_{};
     vise::NativeHandle addon_handle_{};
     uint64_t addon_hash_{};
     double addon_delete_until_{};
