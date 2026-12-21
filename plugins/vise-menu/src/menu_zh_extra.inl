@@ -5878,3 +5878,7 @@
         {"Shows a faint bottom-right note when GitHub has a newer VISE release. Off skips the network check.", "当 GitHub 有更新的 VISE 版本时，在画面右下角显示淡淡的提示。关闭后不会联网检查。"},
         {"Outdated VISE watermark ON", "过期 VISE 水印已开启"},
         {"Outdated VISE watermark OFF", "过期 VISE 水印已关闭"},
+        {"Pause menu Quit Game row ON", "暂停菜单“退出游戏”选项已开启"},
+        {"Pause menu Quit Game row OFF", "暂停菜单“退出游戏”选项已关闭"},
+        {"Quit Game: select it again within 5 seconds to confirm", "退出游戏：请在 5 秒内再次选择以确认"},
+        {"Quitting game...", "正在退出游戏..."},
