@@ -8,12 +8,14 @@
 
 mod bc;
 mod bcpack;
+pub mod dds;
 mod dgtex;
 mod pool;
 mod rds5;
 mod swizzle;
 mod zlib;
 
+pub use dds::{dds_to_dgtex, decode_dds_mip_to_rgba, inspect_dds, DdsInfo, DdsMipSpan};
 pub use pool::{DecodedRgba, TtpfError, TtpfPool, TtpfPoolInfo, TtpfTextureEntry};
 
 pub use bc::{

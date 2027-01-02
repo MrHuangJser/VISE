@@ -3,6 +3,7 @@ import { el, button, scope, viewRoot } from "./ui.js";
 import { decodeImage } from "./binary.js";
 import { mount as renderer } from "./model_view.js";
 import { fieldsEditor, guide } from "./config_view.js";
+import { collectModelTextureKeys, stageSidecarQuick } from "./sidecar_packer.js";
 export function mount(ctx) {
   const root = viewRoot("vehicles"),
     life = scope(root),
@@ -169,6 +170,29 @@ export function mount(ctx) {
         row.append(textureStatus, textureTarget);
         body.append(row);
       }
+      const sidecarRow = el("div", "replace-actions");
+      sidecarRow.style.position = "static";
+      sidecarRow.style.marginTop = "8px";
+      sidecarRow.style.marginBottom = "12px";
+      const sidecarStatus = el("small", "replacement-status");
+      const sidecarKeys = collectModelTextureKeys(detail);
+      const sidecarBtn = button("Stage .textures Sidecar", () =>
+        ctx.run(async () => {
+          const modelName = work.entryName || `${work.model}.zft`;
+          const res = await stageSidecarQuick(ctx, {
+            modelRelPath: `stream/${modelName}`,
+            keys: collectModelTextureKeys(detail),
+          });
+          if (life.alive && res?.staged) {
+            sidecarStatus.textContent = `Staged ${modelName}.textures (${res.count} keys).`;
+          }
+        }),
+      );
+      sidecarBtn.title = sidecarKeys.length
+        ? `Stage ${sidecarKeys.length} submesh texture key(s) into #784 .textures sidecar`
+        : "Open .textures Sidecar packer for this vehicle";
+      sidecarRow.append(sidecarBtn, sidecarStatus);
+      body.append(sidecarRow);
       body.append(el("h3", "", `Attached Mod Parts (${work.parts.length})`));
       if (!work.parts.length)
         body.append(

@@ -2,6 +2,7 @@
 import { el, button, scope, viewRoot, basename, bytes } from "./ui.js";
 import { decodeImage } from "./binary.js";
 import { mount as renderer } from "./model_view.js";
+import { collectModelTextureKeys, stageSidecarQuick } from "./sidecar_packer.js";
 export function mount(ctx, options = {}) {
   const root = viewRoot("models"),
     life = scope(root),
@@ -200,6 +201,14 @@ export function mount(ctx, options = {}) {
           [
             ["Export GLB", exportModel],
             ["Replace with GLB", replaceModel],
+            [
+              "Stage .textures Sidecar",
+              () =>
+                stageSidecarQuick(ctx, {
+                  modelRelPath: "stream/" + (d.name || m.name),
+                  keys: collectModelTextureKeys(d),
+                }),
+            ],
           ],
         );
       }

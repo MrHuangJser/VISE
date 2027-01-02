@@ -1216,7 +1216,7 @@ pub async fn load_image_vimg1(
     let bytes = tauri::async_runtime::spawn_blocking(move || {
         let abs = canonical_path(Path::new(&path))?;
         let ext = file_ext(abs.file_name().and_then(|s| s.to_str()).unwrap_or(""));
-        let (width, height, format, rgba) = if ext == "dgtex" {
+        let (width, height, mip_count, format, rgba) = if ext == "dgtex" {
             let bytes = fs::read(&abs).map_err(|err| format!("{}: {err}", abs.display()))?;
             let image = decode_dgtex_to_rgba(&bytes).map_err(e)?;
             let format = read_dgtex(&bytes)
@@ -1226,16 +1226,21 @@ pub async fn load_image_vimg1(
                     dxgi_label(format)
                 })
                 .unwrap_or_else(|| image.codec.clone());
-            (image.width, image.height, format, image.rgba)
+            (image.width, image.height, image.mip_count.max(1), format, image.rgba)
+        } else if ext == "dds" {
+            let bytes = fs::read(&abs).map_err(|err| format!("{}: {err}", abs.display()))?;
+            let info = vise_ttpf::dds::inspect_dds(&bytes).map_err(e)?;
+            let image = vise_ttpf::dds::decode_dds_mip_to_rgba(&bytes, 0).map_err(e)?;
+            (image.width, image.height, info.mip_count.max(1), info.format_name, image.rgba)
         } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tga") {
             let image = image::open(&abs).map_err(|err| err.to_string())?.to_rgba8();
             let (width, height) = image.dimensions();
-            (width, height, "RGBA8".into(), image.into_raw())
+            (width, height, 1, "RGBA8".into(), image.into_raw())
         } else {
             return Err(format!("cannot decode '{ext}' as an image"));
         };
         let (width, height, rgba) = resize_rgba_to_max_dim(width, height, rgba, max_dim)?;
-        Ok::<_, String>(pack_vimg1(width, height, 0, 1, &format, &rgba))
+        Ok::<_, String>(pack_vimg1(width, height, 0, mip_count, &format, &rgba))
     })
     .await
     .map_err(|err| err.to_string())??;

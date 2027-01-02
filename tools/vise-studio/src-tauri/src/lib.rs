@@ -10,6 +10,7 @@ mod v5_workbench;
 mod v6_addons;
 mod v7_authoring;
 mod v7_diagnostics;
+mod v8_textures_pack;
 
 pub use commands::run_self_test;
 pub use state::{APP_NAME, APP_VERSION, GAME_BUILD};
@@ -120,6 +121,11 @@ pub fn run() {
             v7_diagnostics::studio_read_vise_log,
             v7_diagnostics::studio_runner_diagnostics,
             v7_diagnostics::studio_devbridge_hot_reload,
+            v8_textures_pack::studio_inspect_dds,
+            v8_textures_pack::studio_stage_dds_dgtex,
+            v8_textures_pack::studio_validate_textures_sidecar,
+            v8_textures_pack::studio_list_staged_texture_keys,
+            v8_textures_pack::studio_stage_textures_sidecar,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VISE Studio");

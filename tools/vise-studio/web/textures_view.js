@@ -2,6 +2,7 @@
 import { el, button, scope, viewRoot, basename } from "./ui.js";
 import { mount as viewer } from "./texture_view.js";
 import { mount as mountAddons } from "./addons_view.js";
+import { mount as mountSidecarPacker } from "./sidecar_packer.js";
 export function mount(ctx, options = {}) {
   const root = viewRoot("textures"),
     life = scope(root),
@@ -10,7 +11,7 @@ export function mount(ctx, options = {}) {
     select = el("select"),
     host = el("div", "texture-host");
   select.setAttribute("aria-label", "Texture pool");
-  let child, wizard, dictionaryLife,
+  let child, wizard, dictionaryLife, packerLife,
     category = "all",
     active =
       options.pool ||
@@ -64,11 +65,31 @@ export function mount(ctx, options = {}) {
     if (active) select.value = active.path;
     if (!select.value && select.options.length) select.selectedIndex = 0;
   }
+  function openPacker(packerOpts = {}) {
+    child?.dispose();
+    wizard?.unmount();
+    wizard = null;
+    dictionaryLife?.dispose();
+    dictionaryLife = null;
+    packerLife?.unmount();
+    ctx.inspect(null);
+    tools.hidden = bar.hidden = true;
+    const back = () => {
+      packerLife?.unmount();
+      packerLife = null;
+      tools.hidden = bar.hidden = false;
+      life.ready = open();
+    };
+    packerLife = mountSidecarPacker(host, ctx, { ...packerOpts, back });
+    life.ready = packerLife.ready;
+  }
   const tools = el("div", "toolbar");
   tools.append(
     button("Add-on Wizards", () => {
       child?.dispose();
       dictionaryLife?.dispose();
+      packerLife?.unmount();
+      packerLife = null;
       ctx.inspect(null);
       tools.hidden = bar.hidden = true;
       const back = () => {
@@ -82,6 +103,8 @@ export function mount(ctx, options = {}) {
     }),
     button("Browse .ztd Dictionaries", () => {
       child?.dispose();
+      packerLife?.unmount();
+      packerLife = null;
       ctx.inspect(null);
       tools.hidden = bar.hidden = true;
       dictionaryLife = dictionaries(host, ctx, (asset, stage) => open(asset, stage), () => {
@@ -92,15 +115,17 @@ export function mount(ctx, options = {}) {
       }, () => child?.dispose());
       life.ready = dictionaryLife.ready;
     }),
+    button("DDS → DGTEX", () => openPacker({ initialTab: "dds" })),
+    button(".textures Sidecar", () => openPacker({ initialTab: "sidecar" })),
   );
   bar.append(
     pills,
     select,
-    button("Open Local .dgtex/.png", () =>
+    button("Open Local .dgtex/.dds/.png", () =>
       ctx.run(async () => {
         const path = await ctx.invoke("pick_file", {
           title: "Open local texture",
-          extensions: ["dgtex", "png"],
+          extensions: ["dgtex", "dds", "png"],
         });
         if (path) life.ready = open({ path, name: basename(path) });
       }),
@@ -152,8 +177,10 @@ export function mount(ctx, options = {}) {
     child?.dispose();
     wizard?.unmount();
     dictionaryLife?.dispose();
+    packerLife?.unmount();
   });
-  life.ready = open();
+  if (options.packer) openPacker(options.packer);
+  else life.ready = open();
   return life;
 }
 
