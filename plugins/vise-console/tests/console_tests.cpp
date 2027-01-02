@@ -1094,7 +1094,7 @@ void pluginEventBusTests()
     vise_plugin_info_v1 info{};
     CHECK(vise_plugin_init(&host.api, &info) == VISE_OK);
     CHECK(vise::view(info.version) == "1.4.0");
-    CHECK(host.subs.size() == 3u);
+    CHECK(host.subs.size() == 4u);
 
     host.key(nullptr, 0xC0, 1, 0);
     host.deliver("vise.console.print", R"({"text":"hello from bus"})");
@@ -1132,7 +1132,7 @@ void pluginEventBusTests()
 #endif
 
     vise_plugin_shutdown(&host.api);
-    CHECK(host.unsubscribed == 3);
+    CHECK(host.unsubscribed == 4);
 }
 
 

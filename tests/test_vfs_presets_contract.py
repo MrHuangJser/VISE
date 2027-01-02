@@ -1,4 +1,4 @@
-"""Verify `scripts/lib/vfs_presets.luau` matches `sdk/luau/vfs_presets.d.luau.frag`."""
+"""Verify `scripts/lib/vfs_presets.luau` matches `sdk/luau/vise_stdlib.d.luau`."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CHECK_TYPES = ROOT / "sdk" / "luau" / "check_types.py"
 LIB_FILE = ROOT / "scripts" / "lib" / "vfs_presets.luau"
-FRAG_FILE = ROOT / "sdk" / "luau" / "vfs_presets.d.luau.frag"
+STDLIB_FILE = ROOT / "sdk" / "luau" / "vise_stdlib.d.luau"
 
 
 def load_check_types():
@@ -24,18 +24,18 @@ def load_check_types():
 
 
 class VfsPresetsContractTests(unittest.TestCase):
-    def test_luau_exports_match_type_fragment(self) -> None:
+    def test_luau_exports_match_stdlib_stub(self) -> None:
         mod = load_check_types()
         self.assertTrue(LIB_FILE.is_file(), LIB_FILE)
-        self.assertTrue(FRAG_FILE.is_file(), FRAG_FILE)
+        self.assertTrue(STDLIB_FILE.is_file(), STDLIB_FILE)
 
         exports = mod._extract_module_exports(LIB_FILE.read_text(encoding="utf-8"))
-        blocks = mod._parse_type_blocks(FRAG_FILE.read_text(encoding="utf-8"))
+        blocks = mod._parse_type_blocks(STDLIB_FILE.read_text(encoding="utf-8"))
         self.assertIn("VfsPresetsModule", blocks)
         declared = set(blocks["VfsPresetsModule"].keys())
 
         missing = sorted(exports - declared)
-        self.assertEqual(missing, [], f"vfs_presets.d.luau.frag missing exports: {missing}")
+        self.assertEqual(missing, [], f"vise_stdlib.d.luau missing vfs_presets exports: {missing}")
         self.assertGreaterEqual(len(exports), 15)
 
 

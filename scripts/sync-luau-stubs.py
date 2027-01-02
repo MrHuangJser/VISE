@@ -485,6 +485,15 @@ def extract_plugin_exports(cpp_text: str) -> PluginExports:
         for m in re.finditer(r'\{\s*"([^"]+)"\s*,\s*VISE_GAMEUI_NOTICE_', kind_body):
             exports.gameui_notice_kinds.add(m.group(1))
 
+    # Also pick up modular runtime helpers registered from sibling translation units
+    # (e.g. `settings_page_runtime.cpp` -> `vise.gameui.settings_page.*` and `vise.wardrobe.*`).
+    settings_rt = DEFAULT_PLUGIN_CPP.parent / "settings_page_runtime.cpp"
+    if settings_rt.is_file() and "register_settings_page_and_wardrobe_api" in install_body:
+        rt_text = settings_rt.read_text(encoding="utf-8")
+        for m in re.finditer(r'push_bound_method\s*\([^;]+?"vise\.([A-Za-z0-9_.]+)\.([A-Za-z0-9_]+)"\s*,\s*"([A-Za-z0-9_]+)"', rt_text):
+            ns_path, fn_name = m.group(1), m.group(3)
+            exports.namespaces.setdefault(ns_path, set()).add(fn_name)
+
     return exports
 
 

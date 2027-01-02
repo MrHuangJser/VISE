@@ -32,6 +32,7 @@
 #include "opus_audio.hpp"
 #include "package_watch.hpp"
 #include "png_export.hpp"
+#include "settings_page_runtime.hpp"
 #include "spatial_audio.hpp"
 #include "storage.hpp"
 
@@ -2859,6 +2860,7 @@ public:
                 lua_unref(vm_.get(), row.callback);
         }
         gameui_setting_rows_.clear();
+        vise::luau::release_settings_page_runtime(vm_.get(), settings_page_runtime_);
         release_gameui_text_keys();
         release_gameui_text_sets();
         release_gameui_map_styles();
@@ -3692,6 +3694,7 @@ private:
     uint64_t next_spawn_token_ = 1u;
     bool in_spawn_filter_ = false;
     std::vector<std::unique_ptr<SpawnFilterEntry>> spawn_filters_;
+    vise::luau::SettingsPageRuntimeState settings_page_runtime_{};
     std::map<std::string, int> module_cache_;         // by the name passed to require()
     std::map<std::string, int> module_file_cache_;    // by the module file (see read_module)
     std::vector<std::string> module_loading_stack_;   // module files being loaded
@@ -5275,6 +5278,30 @@ int Script::install_api(lua_State* vm)
     // Mutable per-script state table automatically preserved across live hot-reloads.
     script(vm).push_state_table(vm);
     lua_setfield(vm, -2, "state");
+    {
+        auto& self = script(vm);
+        vise::luau::SettingsPageHostHooks sp_hooks{};
+        sp_hooks.user = &self;
+        sp_hooks.get_gameui = [](void* u) noexcept -> const vise_gameui_api_v1* {
+            return static_cast<Script*>(u)->bound_gameui();
+        };
+        sp_hooks.get_host = [](void* u) noexcept -> vise::Host* {
+            return &static_cast<Script*>(u)->host_;
+        };
+        sp_hooks.is_outside_tick = [](void* u) noexcept -> bool {
+            return static_cast<Script*>(u)->outside_tick();
+        };
+        sp_hooks.prepare_callback = [](void* u) noexcept {
+            static_cast<Script*>(u)->reset_execution();
+        };
+        sp_hooks.set_in_tick_event = [](void* u, bool active) noexcept {
+            static_cast<Script*>(u)->in_tick_event_ = active;
+        };
+        sp_hooks.report_error = [](void* u, lua_State* lvm, const char* ctx) noexcept {
+            static_cast<Script*>(u)->report(lvm, ctx ? ctx : "settings_page callback failed");
+        };
+        vise::luau::register_settings_page_and_wardrobe_api(vm, -1, self.settings_page_runtime_, sp_hooks);
+    }
     lua_setreadonly(vm, -1, true);
     lua_setglobal(vm, "vise");
     if (script(vm).enable_require_) {
@@ -10291,6 +10318,7 @@ void Script::tick(double dt)
     vise::luau::anim::pump_pending_plays(host_, anim_resources_, elapsed);
     tick_timers(elapsed * 1000.0);
     pump_gameui_settings();
+    vise::luau::pump_settings_page_events(vm_.get(), settings_page_runtime_);
     for (std::size_t i = 0; i < handler_count_; ++i)
         step(handlers_[i], elapsed);
     vise::luau::engine_audio_tick(this, host_, engine_audio_);

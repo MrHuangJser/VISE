@@ -295,7 +295,7 @@ const char* coreStateName(int32_t state)
 struct State {
     vise::Host host;
     vise_handle_t tick{}, hud{}, key{};
-    vise_handle_t ev_print{}, ev_eval_result{}, ev_reg_alias{};
+    vise_handle_t ev_print{}, ev_eval_result{}, ev_reg_alias{}, ev_vfs_state{};
     Settings config;
     fs::path runner_root;
     fs::path plugins_dir;
@@ -751,6 +751,12 @@ struct State {
             (void)self->engine.register_alias(std::move(parsed->first), std::move(parsed->second));
     } catch (...) {}
 
+    static void VISE_CALL onVfsStateEvent(void* user, vise_str_view_t, vise_str_view_t payload) try
+    {
+        auto* self = static_cast<State*>(user);
+        (void)self->engine.ingest_vfs_state_json(vise::view(payload));
+    } catch (...) {}
+
     void registerEventSubscriptions()
     {
         if (!host.has_events())
@@ -758,6 +764,7 @@ struct State {
         (void)host.subscribe_event("vise.console.print", onPrintEvent, this, &ev_print);
         (void)host.subscribe_event("vise.console.eval.result", onEvalResultEvent, this, &ev_eval_result);
         (void)host.subscribe_event("vise.console.register_alias", onRegisterAliasEvent, this, &ev_reg_alias);
+        (void)host.subscribe_event("vise.vfs.state", onVfsStateEvent, this, &ev_vfs_state);
     }
 
     // Script thread only. Lines are read while hidden so "log on" starts from now.
@@ -799,6 +806,8 @@ struct State {
         }
         stopEvalWorker();
         engine.flush_history();
+        if (ev_vfs_state.id)
+            host.unsubscribe_event(ev_vfs_state);
         if (ev_reg_alias.id)
             host.unsubscribe_event(ev_reg_alias);
         if (ev_eval_result.id)

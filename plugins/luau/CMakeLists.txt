@@ -60,6 +60,7 @@ add_library(vise_luau_plugin SHARED
     src/input_keys.cpp
     src/input_pad.cpp
     src/law_runtime.cpp
+    src/settings_page_runtime.cpp
     src/linux_evdev_input.cpp
 )
 target_compile_features(vise_luau_plugin PRIVATE cxx_std_20)

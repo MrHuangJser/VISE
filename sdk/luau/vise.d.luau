@@ -8098,6 +8098,42 @@ type ViseGameUiSettingsApi = {
     row_remove: (id: number) -> (boolean, string?),
 }
 
+type ViseGameUiSettingsRowKind = "bool" | "toggle" | "int" | "float" | "list" | "action" | number
+
+type ViseGameUiSettingsRowSpec = {
+    label: string,
+    kind: ViseGameUiSettingsRowKind?,
+    type: ViseGameUiSettingsRowKind?,
+    help: string?,
+    value: (boolean | number)?,
+    default: (boolean | number)?,
+    min: number?,
+    max: number?,
+    step: number?,
+    options: { string }?,
+    on_change: ((value: any) -> ())?,
+    on_action: ((press_count: number) -> ())?,
+}
+
+type ViseGameUiSettingsPageApi = {
+    create: (title: string) -> (number | boolean, string?),
+    destroy: (page_id: number) -> (boolean, string?),
+    tab_add: (page_id: number, label: string) -> (number | boolean, string?),
+    section_add: (tab_id: number, label: string) -> (number | boolean, string?),
+    row_add: ((section_id: number, spec: ViseGameUiSettingsRowSpec, on_change: ((value: any) -> ())?) -> (number | boolean, string?))
+        & ((section_id: number, label: string, kind: ViseGameUiSettingsRowKind?, value_or_opts: any?, on_change: ((value: any) -> ())?) -> (number | boolean, string?)),
+    row_set: (row_id: number, value: boolean | number) -> (boolean, string?),
+    row_set_range: (row_id: number, min: number, max: number, step: number?) -> (boolean, string?),
+    row_set_help: (row_id: number, help: string?) -> (boolean, string?),
+    row_set_visible_when: (row_id: number, controller_row_id: number?, min_value: (number | boolean)?, max_value: (number | boolean)?) -> (boolean, string?),
+    row_poll: (row_id: number) -> (boolean | number, boolean | string),
+    open: (page_id: number) -> (boolean, string?),
+    is_open: (page_id: number) -> (boolean, string?),
+    get_focused_row: (page_id: number) -> (number | boolean, string?),
+    select_tab: (page_id: number, tab_id: number) -> (boolean, string?),
+    on_close: (page_id: number, callback: ((page_id: number) -> ())?) -> (boolean, string?),
+}
+
 type ViseGameUiRadioDisplayBindOpts = {
     station_hash: number?,
     station_name: string?,
@@ -8232,6 +8268,7 @@ type ViseGameUiApi = {
     phone: ViseGameUiPhoneApi,
     pause: ViseGameUiPauseApi,
     settings: ViseGameUiSettingsApi,
+    settings_page: ViseGameUiSettingsPageApi,
     radio: ViseGameUiRadioApi,
     map: ViseGameUiMapApi,
 }
@@ -8418,6 +8455,14 @@ type ViseWardrobeApi = {
     has: (item_hash: number, ped: (number | string)?) -> (boolean?, string?),
     -- slot_hash 0 uses the native default slot. Pass 0 explicitly to name a ped without a slot.
     add: (item_hash: number, slot_hash: number?, ped: (number | string)?) -> (boolean?, string?),
+    grant: (item_hash: number | string, slot_hash: (number | string)?, mode: number?, variant: (number | string)?) -> (boolean?, string?, number?),
+    slot_of: (item_hash: number | string) -> (number?, string?),
+    set_content_tag: (tag_hash: string | number, enabled: boolean) -> (boolean?, string?),
+    is_content_tag_on: (tag_hash: string | number) -> (boolean?, string?),
+    item_content_tag: (item_hash: number | string, variant: (number | string)?) -> (string?, string?),
+    load_collection: (collection_id: number) -> (boolean?, string?),
+    collection_item: (collection_id: number, index: number) -> (string?, (number | string)?, number?),
+    request_model_outfit: (model: string | number, outfit_hash: number | string) -> (string?, string?),
 }
 
 type ViseAnimFlags = {
