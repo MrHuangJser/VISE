@@ -233,12 +233,162 @@ export function mount(ctx) {
   const error = notice("", true),
     surface = el("div", "image-surface"),
     canvas = el("canvas"),
+    dropOverlay = el("div", "dropzone-overlay", "Drop a .png file to stage a .dgtex replacement"),
     info = el("div", "image-info"),
     dimensions = el("span", "", "Loading decoded pixels…"),
     scaleInfo = el("span");
-  surface.append(canvas);
+  dropOverlay.hidden = true;
+  surface.append(canvas, dropOverlay);
   info.append(dimensions, scaleInfo);
   main.append(toolbar, encodeDrawer, error, surface, info);
+  function extractPngDropPath(event) {
+    const dt = event?.dataTransfer;
+    if (!dt) return null;
+    if (dt.files?.length) {
+      for (const file of dt.files) {
+        const candidate = file.path || file.name || "";
+        if (/\.png$/i.test(candidate)) return candidate;
+      }
+    }
+    const raw = dt.getData("text/uri-list") || dt.getData("text/plain") || "";
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      let cleaned = trimmed;
+      if (cleaned.startsWith("file:///")) {
+        try { cleaned = decodeURIComponent(cleaned.slice(8)); } catch {}
+      } else if (cleaned.startsWith("file://")) {
+        try { cleaned = decodeURIComponent(cleaned.slice(7)); } catch {}
+      }
+      if (/\.png$/i.test(cleaned)) return cleaned;
+    }
+    return null;
+  }
+  async function stageDroppedPng(pngFilePath, targetEntry) {
+    if (!hasEntries) return;
+    if (!/\.png$/i.test(pngFilePath || "")) {
+      ctx.toast("Drop a .png file to stage a texture replacement.");
+      return;
+    }
+    const target = targetEntry || selected;
+    if (!target) {
+      ctx.toast("Select a texture before dropping a PNG.");
+      return;
+    }
+    const result = dictionary
+      ? await ctx.invoke("studio_stage_ztd_texture_replace", {
+          ...dictionary,
+          pngPath: pngFilePath,
+          textureName: target.name,
+          textureIndex: target.index,
+        })
+      : await ctx.invoke("studio_stage_texture_replace", {
+          poolPath: ctx.asset.path,
+          keyHex: target.keyHex,
+          pngPath: pngFilePath,
+          format: target.formatName || "BC7",
+        });
+    if (!life.alive) return;
+    await ctx.refreshStaged();
+    ctx.toast("Staged: " + (result?.title || target.keyHex || target.name));
+  }
+  if (hasEntries) {
+    surface.classList.add("drop-target");
+    life.on(surface, "dragover", (ev) => {
+      ev.preventDefault();
+      surface.classList.add("drop-active");
+      const label = selected?.keyHex || selected?.name || "selected texture";
+      dropOverlay.textContent = `Drop PNG to replace ${label}`;
+      dropOverlay.hidden = false;
+    });
+    life.on(surface, "dragleave", (ev) => {
+      if (ev.target === surface || !surface.contains(ev.relatedTarget)) {
+        surface.classList.remove("drop-active");
+        dropOverlay.hidden = true;
+      }
+    });
+    life.on(surface, "drop", (ev) => {
+      ev.preventDefault();
+      surface.classList.remove("drop-active");
+      dropOverlay.hidden = true;
+      const dropped = extractPngDropPath(ev);
+      if (!dropped) {
+        ctx.toast("Drop a .png file to replace this texture.");
+        return;
+      }
+      ctx.run(() => stageDroppedPng(dropped, selected));
+    });
+    const api = window.__TAURI_INTERNALS__;
+    if (api?.invoke && api?.transformCallback) {
+      const unsubs = [];
+      let dropDisposed = false;
+      const listen = async (eventName, fn) => {
+        const handler = api.transformCallback((message) => {
+          if (!dropDisposed) fn(message?.payload || {});
+        });
+        try {
+          const eventId = await api.invoke("plugin:event|listen", {
+            event: eventName,
+            target: { kind: "Any" },
+            handler,
+          });
+          if (dropDisposed) {
+            api.unregisterCallback?.(handler);
+            api.invoke("plugin:event|unlisten", { event: eventName, eventId }).catch(() => {});
+            return;
+          }
+          unsubs.push(() => {
+            api.unregisterCallback?.(handler);
+            api.invoke("plugin:event|unlisten", { event: eventName, eventId }).catch(() => {});
+          });
+        } catch {
+          api.unregisterCallback?.(handler);
+        }
+      };
+      const showOverlay = (p) => {
+        surface.classList.add("drop-active");
+        const label = selected?.keyHex || selected?.name || "selected texture";
+        dropOverlay.textContent = `Drop PNG to replace ${label}`;
+        dropOverlay.hidden = false;
+        entries.querySelectorAll(".drop-active").forEach((n) => n.classList.remove("drop-active"));
+        const pos = p?.position;
+        if (pos && typeof pos.x === "number" && typeof pos.y === "number") {
+          const hit = document.elementFromPoint(pos.x, pos.y)?.closest?.(".texture-entry");
+          if (hit) hit.classList.add("drop-active");
+        }
+      };
+      const hideOverlay = () => {
+        surface.classList.remove("drop-active");
+        dropOverlay.hidden = true;
+        entries.querySelectorAll(".drop-active").forEach((n) => n.classList.remove("drop-active"));
+      };
+      listen("tauri://drag-enter", showOverlay);
+      listen("tauri://drag-over", showOverlay);
+      listen("tauri://drag-leave", hideOverlay);
+      listen("tauri://drag-drop", (p) => {
+        hideOverlay();
+        const pngFile = (p.paths || []).find((path) => /\.png$/i.test(path));
+        if (!pngFile) {
+          if (p.paths?.length) ctx.toast("Drop a .png file to replace this texture.");
+          return;
+        }
+        let target = selected;
+        const pos = p?.position;
+        if (pos && typeof pos.x === "number" && typeof pos.y === "number") {
+          const hit = document.elementFromPoint(pos.x, pos.y)?.closest?.(".texture-entry");
+          if (hit) {
+            const found = pageEntries.find((en) => en.index === Number(hit.dataset.index));
+            if (found) target = found;
+          }
+        }
+        ctx.run(() => stageDroppedPng(pngFile, target));
+      });
+      life.add(() => {
+        dropDisposed = true;
+        while (unsubs.length) unsubs.pop()();
+      });
+    }
+  }
   const source = el("canvas");
   const off = () => source.getContext("2d");
   const target = () => canvas.getContext("2d");
@@ -534,6 +684,24 @@ export function mount(ctx) {
         el("span", "key", name),
         el("small", "", `${entry.width}×${entry.height} · ${entry.formatName}`),
       );
+      if (hasEntries) {
+        row.ondragover = (ev) => {
+          ev.preventDefault();
+          row.classList.add("drop-active");
+        };
+        row.ondragleave = () => row.classList.remove("drop-active");
+        row.ondrop = (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          row.classList.remove("drop-active");
+          const dropped = extractPngDropPath(ev);
+          if (!dropped) {
+            ctx.toast("Drop a .png file to replace " + name + ".");
+            return;
+          }
+          ctx.run(() => stageDroppedPng(dropped, entry));
+        };
+      }
       entries.append(row);
     });
     if (!pageEntries.length)

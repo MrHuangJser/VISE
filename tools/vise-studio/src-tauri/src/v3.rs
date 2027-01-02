@@ -336,6 +336,40 @@ pub struct RpfDocumentDto {
     pub hex_bytes: Vec<u8>,
 }
 
+pub const MAX_HEX_PAGE_BYTES: usize = 65_536;
+pub const DEFAULT_HEX_PAGE_BYTES: usize = 4_096;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpfEntryPageDto {
+    pub total_bytes: u64,
+    pub offset: u64,
+    pub length: usize,
+    pub hex_lines: Vec<String>,
+    pub utf8_preview: String,
+    pub is_text: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpatchStageResultDto {
+    pub staged_rel: String,
+    pub op_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    pub staged: StagedChangeDto,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchExtractResultDto {
+    pub extracted: usize,
+    pub failed: usize,
+    pub errors: Vec<String>,
+    pub out_dir: Option<String>,
+    pub canceled: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StagedChangeDto {
@@ -1239,7 +1273,7 @@ pub fn document_of(name: &str, ext: &str, bytes: &[u8], virt: u64) -> Result<Rpf
     } else {
         ("binary".into(), String::new(), false)
     };
-    let hex_len = bytes.len().min(2048);
+    let hex_len = bytes.len().min(DEFAULT_HEX_PAGE_BYTES);
     Ok(RpfDocumentDto {
         name: name.into(),
         ext: ext.into(),
@@ -1249,6 +1283,446 @@ pub fn document_of(name: &str, ext: &str, bytes: &[u8], virt: u64) -> Result<Rpf
         text,
         hex_bytes: bytes[..hex_len].to_vec(),
     })
+}
+
+pub fn format_entry_page(bytes: &[u8], offset: u64, length: usize) -> RpfEntryPageDto {
+    let total_bytes = bytes.len() as u64;
+    let start = usize::try_from(offset)
+        .unwrap_or(bytes.len())
+        .min(bytes.len());
+    let req_len = if length == 0 {
+        DEFAULT_HEX_PAGE_BYTES
+    } else {
+        length.min(MAX_HEX_PAGE_BYTES)
+    };
+    let end = start.saturating_add(req_len).min(bytes.len());
+    let slice = &bytes[start..end];
+
+    let mut hex_lines = Vec::with_capacity(slice.len().div_ceil(16));
+    let mut rel = 0usize;
+    while rel < slice.len() {
+        let row_end = (rel + 16).min(slice.len());
+        let row = &slice[rel..row_end];
+        let mut line = String::with_capacity(80);
+        use std::fmt::Write as _;
+        let _ = write!(line, "{:08X}  ", start + rel);
+        for i in 0..16 {
+            if i == 8 {
+                line.push(' ');
+            }
+            if i < row.len() {
+                let _ = write!(line, "{:02X} ", row[i]);
+            } else {
+                line.push_str("   ");
+            }
+        }
+        line.push(' ');
+        line.push('|');
+        for &b in row {
+            line.push(if (0x20..0x7F).contains(&b) { b as char } else { '.' });
+        }
+        line.push('|');
+        hex_lines.push(line);
+        rel = row_end;
+    }
+
+    let is_text = classify_slice_is_text(if slice.is_empty() {
+        &bytes[..bytes.len().min(4096)]
+    } else {
+        slice
+    });
+    let utf8_preview = String::from_utf8_lossy(slice).into_owned();
+
+    RpfEntryPageDto {
+        total_bytes,
+        offset: start as u64,
+        length: slice.len(),
+        hex_lines,
+        utf8_preview,
+        is_text,
+    }
+}
+
+fn classify_slice_is_text(slice: &[u8]) -> bool {
+    if slice.is_empty() {
+        return true;
+    }
+    if slice.contains(&0) {
+        return false;
+    }
+    let valid_text = match std::str::from_utf8(slice) {
+        Ok(s) => s,
+        Err(err) if err.error_len().is_none() => {
+            // Incomplete multi-byte UTF-8 sequence split across the page boundary.
+            std::str::from_utf8(&slice[..err.valid_up_to()]).unwrap_or("")
+        }
+        Err(_) => return false,
+    };
+    let mut total = 0usize;
+    let mut printable = 0usize;
+    for ch in valid_text.chars().take(4096) {
+        total += 1;
+        if ch == '\n' || ch == '\r' || ch == '\t' || !ch.is_control() {
+            printable += 1;
+        }
+    }
+    total == 0 || printable * 10 >= total * 9
+}
+
+fn resolve_chain(
+    archive_path: Option<&str>,
+    archive_chain: Option<&[String]>,
+) -> Result<Vec<String>, String> {
+    if let Some(chain) = archive_chain.filter(|c| !c.is_empty()) {
+        return Ok(chain.to_vec());
+    }
+    if let Some(raw) = archive_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let parts: Vec<String> = raw
+            .split("::")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !parts.is_empty() {
+            return Ok(parts);
+        }
+    }
+    Err("archivePath or archiveChain is required".into())
+}
+
+fn resolve_entry_index(
+    session: &RpfSession,
+    chain: &[String],
+    entry_path: Option<&str>,
+    entry_index: Option<usize>,
+) -> Result<usize, String> {
+    if let Some(idx) = entry_index {
+        return Ok(idx);
+    }
+    let token = entry_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "entryPath or entryIndex is required".to_string())?;
+    let archive = cached_chain(session, chain)?;
+    let names = vise_vicerpf::nameset::bundled();
+    find_entry(&session.exe, names, &archive, token)
+}
+
+fn is_windows_device_stem(lower: &str) -> bool {
+    let stem = lower.split('.').next().unwrap_or(lower);
+    matches!(stem, "con" | "prn" | "aux" | "nul")
+        || matches!(
+            stem.as_bytes(),
+            [b'c', b'o', b'm', b'1'..=b'9'] | [b'l', b'p', b't', b'1'..=b'9']
+        )
+}
+
+pub fn xml_to_meta_node(xml: &str) -> Result<vise_studio_api::MetaNode, String> {
+    let doc = vise_vicerpf::roxmltree::Document::parse(xml)
+        .map_err(|e| format!("Invalid XML: {e}"))?;
+    Ok(roxml_element_to_meta(doc.root_element()))
+}
+
+fn roxml_element_to_meta(node: vise_vicerpf::roxmltree::Node<'_, '_>) -> vise_studio_api::MetaNode {
+    let mut attributes = std::collections::BTreeMap::new();
+    for attr in node.attributes() {
+        attributes.insert(attr.name().to_string(), attr.value().to_string());
+    }
+    let mut children = Vec::new();
+    let mut text_buf = String::new();
+    let flush_text = |buf: &mut String, out: &mut Vec<vise_studio_api::MetaNode>| {
+        if !buf.trim().is_empty() {
+            out.push(vise_studio_api::MetaNode {
+                name: "#text".into(),
+                kind: "text".into(),
+                attributes: std::collections::BTreeMap::from([(
+                    "value".into(),
+                    std::mem::take(buf),
+                )]),
+                children: Vec::new(),
+            });
+        } else {
+            buf.clear();
+        }
+    };
+    for child in node.children() {
+        if child.is_element() {
+            flush_text(&mut text_buf, &mut children);
+            children.push(roxml_element_to_meta(child));
+        } else if child.is_text() {
+            if let Some(t) = child.text() {
+                text_buf.push_str(t);
+            }
+        }
+    }
+    flush_text(&mut text_buf, &mut children);
+    vise_studio_api::MetaNode {
+        name: node.tag_name().name().to_string(),
+        kind: "element".into(),
+        attributes,
+        children,
+    }
+}
+
+pub fn safe_vpatch_stem(file_name: &str) -> String {
+    let leaf = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
+    let stem = leaf.rsplit_once('.').map_or(leaf, |(s, _)| s);
+    let mut cleaned = String::with_capacity(stem.len().min(64));
+    let mut prev_sep = false;
+    for ch in stem.chars() {
+        if cleaned.len() >= 64 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            cleaned.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep && !cleaned.is_empty() {
+            cleaned.push('_');
+            prev_sep = true;
+        }
+    }
+    let trimmed = cleaned.trim_matches(['_', '-']).to_string();
+    if trimmed.is_empty() {
+        return "patch".into();
+    }
+    if is_windows_device_stem(&trimmed) {
+        return format!("patch_{trimmed}");
+    }
+    trimmed
+}
+
+fn infer_vpatch_target(chain: &[String], file: &str) -> String {
+    let root_mount = chain
+        .first()
+        .map(|p| {
+            let leaf = p.rsplit(['/', '\\']).next().unwrap_or(p);
+            leaf.rsplit_once('.')
+                .map_or(leaf, |(stem, _)| stem)
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "common".into());
+    let rel = file.replace('\\', "/");
+    let rel = rel.trim_start_matches('/');
+    if chain.len() > 1 && !rel.contains('/') {
+        let mut parts = Vec::new();
+        for seg in &chain[1..] {
+            let trimmed = seg.trim();
+            if trimmed.starts_with('#') || trimmed.is_empty() {
+                continue;
+            }
+            let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+            let stem = leaf.strip_suffix(".rpf").or_else(|| leaf.strip_suffix(".RPF")).unwrap_or(leaf);
+            if !stem.is_empty() {
+                parts.push(stem.to_string());
+            }
+        }
+        if !parts.is_empty() {
+            return format!("{root_mount}:/{}/{rel}", parts.join("/"));
+        }
+    }
+    format!("{root_mount}:/{rel}")
+}
+
+pub fn build_xml_vpatch(
+    stock_xml: &str,
+    edited_xml: &str,
+    target: &str,
+    file_name: &str,
+    mod_name: Option<&str>,
+    priority: Option<i64>,
+) -> Result<(String, String, usize), String> {
+    let base = xml_to_meta_node(stock_xml)
+        .map_err(|e| format!("Stock XML parse error: {e}"))?;
+    let edited = xml_to_meta_node(edited_xml)
+        .map_err(|e| format!("Edited XML parse error: {e}"))?;
+    let ops = vise_meta::diff_meta_trees(&base, &edited);
+    if ops.is_empty() {
+        return Err("No XML differences detected relative to the stock entry.".into());
+    }
+    if ops.iter().any(|op| op.op == "unsupported_root_replacement") {
+        return Err(
+            "Cannot represent root element rename or root attribute removal as a stackable .vpatch.json. Use Stage XML Edit (Full Replace) instead."
+                .into(),
+        );
+    }
+    let op_count = ops.len();
+    let doc = vise_meta::VpatchDocument {
+        mod_name: mod_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("studio-vpatch")
+            .to_string(),
+        priority: priority.unwrap_or(100),
+        target: target.trim().to_string(),
+        ops,
+    };
+    let json = vise_meta::vpatch_to_json(&doc).map_err(|e| {
+        format!(
+            "Cannot serialize stackable .vpatch.json ({e}). Use Stage XML Edit (Full Replace) instead."
+        )
+    })?;
+    let staged_rel = format!("patches/{}.vpatch.json", safe_vpatch_stem(file_name));
+    Ok((staged_rel, format!("{json}\n"), op_count))
+}
+
+pub fn validate_override_rel_path(target_rel_path: &str) -> Result<String, String> {
+    let rel = target_rel_path.trim().replace('\\', "/");
+    if rel.is_empty()
+        || rel.len() > 512
+        || rel.contains(':')
+        || rel.chars().any(|c| c.is_control() || matches!(c, '?' | '*' | '"' | '<' | '>' | '|'))
+    {
+        return Err("Invalid package-relative override path.".into());
+    }
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() < 2 || parts.iter().any(|p| matches!(*p, "" | "." | "..")) {
+        return Err(
+            "Override path must stay inside a package root (e.g. overrides/... or stream/...) without traversal segments."
+                .into(),
+        );
+    }
+    for part in &parts {
+        if is_windows_device_stem(&part.to_ascii_lowercase()) {
+            return Err(format!("Reserved Windows filename segment '{part}' is not allowed."));
+        }
+    }
+    let root = parts[0].to_ascii_lowercase();
+    let known_root = matches!(
+        root.as_str(),
+        "overrides"
+            | "stream"
+            | "textures"
+            | "patches"
+            | "labels"
+            | "modshop"
+            | "ranges"
+            | "tables"
+            | "entries"
+            | "presets"
+    );
+    if !known_root {
+        return Err(format!(
+            "Override path must start with a supported VISE package root (overrides/, stream/, textures/, patches/, etc.), got '{root}/'."
+        ));
+    }
+    let ext = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    if matches!(
+        ext.as_str(),
+        "exe" | "bat" | "ps1" | "cmd" | "com" | "scr" | "dll" | "asi" | "vbs" | "js"
+    ) {
+        return Err(format!("Refusing to stage executable extension '.{ext}'."));
+    }
+    Ok(rel)
+}
+
+fn infer_override_kind(rel: &str) -> String {
+    let ext = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    if rel.starts_with("textures/") || ext == "ztd" || ext == "dgtex" {
+        "texture".into()
+    } else if rel.starts_with("patches/") || rel.to_ascii_lowercase().ends_with(".vpatch.json") {
+        "vpatch".into()
+    } else if matches!(ext.as_str(), "zdr" | "zft" | "zdd") {
+        "model".into()
+    } else if matches!(ext.as_str(), "awc" | "rel" | "wav" | "ogg") {
+        "audio".into()
+    } else if rel.starts_with("labels/") {
+        "labels".into()
+    } else if rel.starts_with("modshop/") {
+        "modshop".into()
+    } else {
+        "override".into()
+    }
+}
+
+fn pack_stream_if_resource(
+    archive: &Archive,
+    session: &RpfSession,
+    entry: &Entry,
+    rel: &str,
+    bytes: Vec<u8>,
+) -> Vec<u8> {
+    if !rel.starts_with("stream/") || entry.virt == 0 || bytes.starts_with(b"RSC8") {
+        return bytes;
+    }
+    let Ok(location) = archive.resource_location(&session.exe, entry) else {
+        return bytes;
+    };
+    let Some(flags) = location.get(..8) else {
+        return bytes;
+    };
+    let packed = {
+        let Some((system, graphics)) = bytes.split_at_checked(entry.virt as usize) else {
+            return bytes;
+        };
+        let fits = [
+            (system.len(), vise_rsc8::SYSTEM_SIZE_MASK as usize),
+            (graphics.len(), vise_rsc8::GRAPHICS_SIZE_MASK as usize),
+        ]
+        .into_iter()
+        .all(|(len, mask)| {
+            let alignment = if len > 65536 { 65536 } else { 16 };
+            len.next_multiple_of(alignment) <= mask
+        });
+        if fits {
+            let version = ((flags[0] & 15) << 4) | (flags[4] & 15);
+            let mut out = vise_rsc8::pack_uncompressed(version, system, graphics);
+            out[11] |= flags[3] & 0x80;
+            Some(out)
+        } else {
+            None
+        }
+    };
+    packed.unwrap_or(bytes)
+}
+
+pub fn sanitize_extract_rel_path(entry_name: &str, fallback_index: usize) -> PathBuf {
+    let mut out = PathBuf::new();
+    for raw in entry_name.split(['/', '\\']) {
+        let cleaned: String = raw
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control() && !matches!(c, ':' | '?' | '*' | '"' | '<' | '>' | '|'))
+            .collect();
+        let cleaned = cleaned.trim_matches(['.', ' ']);
+        if cleaned.is_empty() || matches!(cleaned, "." | "..") {
+            continue;
+        }
+        let safe = if is_windows_device_stem(&cleaned.to_ascii_lowercase()) {
+            format!("_{cleaned}")
+        } else {
+            cleaned.to_string()
+        };
+        out.push(safe);
+    }
+    if out.as_os_str().is_empty() {
+        out.push(format!("entry_{fallback_index}.bin"));
+    }
+    out
+}
+
+fn unique_dest_path(out_dir: &Path, rel: &Path, used: &mut std::collections::HashSet<PathBuf>) -> PathBuf {
+    let candidate = out_dir.join(rel);
+    if used.insert(candidate.clone()) {
+        return candidate;
+    }
+    let stem = rel
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("entry");
+    let ext = rel.extension().and_then(|s| s.to_str());
+    let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+    for n in 2..100_000usize {
+        let name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem}_{n}.{e}"),
+            _ => format!("{stem}_{n}"),
+        };
+        let next = out_dir.join(parent).join(name);
+        if used.insert(next.clone()) {
+            return next;
+        }
+    }
+    candidate
 }
 
 fn cached_ztd_textures(
@@ -2416,6 +2890,240 @@ pub async fn studio_stage_xml_edit(
 }
 
 #[tauri::command]
+pub async fn studio_stage_xml_vpatch(
+    archive_chain: Option<Vec<String>>,
+    entry_index: Option<usize>,
+    archive_path: Option<String>,
+    entry_path: Option<String>,
+    xml_text: String,
+    target_vfs_path: Option<String>,
+    mod_name: Option<String>,
+    priority: Option<i64>,
+    state: tauri::State<'_, StudioState>,
+) -> Result<VpatchStageResultDto, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let chain = resolve_chain(archive_path.as_deref(), archive_chain.as_deref())?;
+        let game = game_from(&state)?;
+        let session = session(&state, &game)?;
+        let idx = resolve_entry_index(&session, &chain, entry_path.as_deref(), entry_index)?;
+        let (_a, entry, bytes, ext, file) = shared_entry(&session, &chain, idx)?;
+        let stock_doc = document_of(&file, &ext, &bytes, entry.virt)?;
+        if stock_doc.text.trim().is_empty() {
+            return Err(
+                "Stock entry does not decode to editable XML. Use Override in Mod or full binary replace instead."
+                    .into(),
+            );
+        }
+        let target = target_vfs_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| infer_vpatch_target(&chain, &file));
+        let (staged_rel, json_text, op_count) = build_xml_vpatch(
+            &stock_doc.text,
+            &xml_text,
+            &target,
+            &file,
+            mod_name.as_deref(),
+            priority,
+        )?;
+        let payload = json_text.into_bytes();
+        let title = staged_rel
+            .rsplit('/')
+            .next()
+            .unwrap_or(&staged_rel)
+            .to_string();
+        let item = StagedChange {
+            id: new_id(),
+            kind: "vpatch".into(),
+            title,
+            target,
+            source: format!(
+                "vpatch diff ({op_count} op{})",
+                if op_count == 1 { "" } else { "s" }
+            ),
+            size_bytes: payload.len() as u64,
+            rel_path: staged_rel.clone(),
+            bytes: payload,
+            rebuild: None,
+        };
+        let staged = stage_push(&state, item)?;
+        Ok(VpatchStageResultDto {
+            staged_rel,
+            op_count,
+            fallback_reason: None,
+            staged,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn studio_stage_rpf_entry_as_override(
+    archive_path: Option<String>,
+    entry_path: Option<String>,
+    archive_chain: Option<Vec<String>>,
+    entry_index: Option<usize>,
+    target_rel_path: String,
+    state: tauri::State<'_, StudioState>,
+) -> Result<StagedChangeDto, String> {
+    let rel = validate_override_rel_path(&target_rel_path)?;
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let chain = resolve_chain(archive_path.as_deref(), archive_chain.as_deref())?;
+        let game = game_from(&state)?;
+        let session = session(&state, &game)?;
+        let idx = resolve_entry_index(&session, &chain, entry_path.as_deref(), entry_index)?;
+        let (archive, entry, raw_bytes, _ext, file) = shared_entry(&session, &chain, idx)?;
+        let bytes = pack_stream_if_resource(&archive, &session, &entry, &rel, raw_bytes);
+        let title = rel.rsplit('/').next().unwrap_or(&file).to_string();
+        let item = StagedChange {
+            id: new_id(),
+            kind: infer_override_kind(&rel),
+            title,
+            target: rel.clone(),
+            source: format!("{} / {file}", archive_label(&chain)),
+            size_bytes: bytes.len() as u64,
+            rel_path: rel,
+            bytes,
+            rebuild: None,
+        };
+        stage_push(&state, item)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn studio_batch_extract_rpf_entries(
+    archive_path: Option<String>,
+    entry_paths: Option<Vec<String>>,
+    archive_chain: Option<Vec<String>>,
+    entry_indices: Option<Vec<usize>>,
+    out_dir: Option<String>,
+    state: tauri::State<'_, StudioState>,
+) -> Result<BatchExtractResultDto, String> {
+    let chain = resolve_chain(archive_path.as_deref(), archive_chain.as_deref())?;
+    let mut targets: Vec<(Option<usize>, Option<String>)> = Vec::new();
+    if let Some(indices) = entry_indices {
+        for idx in indices {
+            targets.push((Some(idx), None));
+        }
+    }
+    if targets.is_empty() {
+        if let Some(paths) = entry_paths {
+            for p in paths {
+                let trimmed = p.trim();
+                if !trimmed.is_empty() {
+                    targets.push((None, Some(trimmed.to_string())));
+                }
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Err("Select at least one archive entry to extract.".into());
+    }
+    let chosen_dir = match out_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => match commands::pick_folder() {
+            Some(dir) => PathBuf::from(dir),
+            None => {
+                return Ok(BatchExtractResultDto {
+                    extracted: 0,
+                    failed: 0,
+                    errors: Vec::new(),
+                    out_dir: None,
+                    canceled: true,
+                });
+            }
+        },
+    };
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        fs::create_dir_all(&chosen_dir).map_err(|e| format!("creating {}: {e}", chosen_dir.display()))?;
+        let canon_out = commands::canonical_path(&chosen_dir)?;
+        let game = game_from(&state)?;
+        let session = session(&state, &game)?;
+        let mut extracted = 0usize;
+        let mut failed = 0usize;
+        let mut errors = Vec::new();
+        let mut used = std::collections::HashSet::new();
+        for (i, (entry_idx, entry_tok)) in targets.into_iter().enumerate() {
+            let label = entry_tok
+                .clone()
+                .or_else(|| entry_idx.map(|idx| format!("#{idx}")))
+                .unwrap_or_else(|| format!("#{i}"));
+            let resolved = resolve_entry_index(&session, &chain, entry_tok.as_deref(), entry_idx);
+            let idx = match resolved {
+                Ok(idx) => idx,
+                Err(err) => {
+                    failed += 1;
+                    errors.push(format!("{label}: {err}"));
+                    continue;
+                }
+            };
+            match shared_entry(&session, &chain, idx) {
+                Ok((_a, _e, bytes, _ext, file)) => {
+                    let rel = sanitize_extract_rel_path(&file, idx);
+                    let dest = unique_dest_path(&canon_out, &rel, &mut used);
+                    if !dest.starts_with(&canon_out) {
+                        failed += 1;
+                        errors.push(format!("{file}: refused path outside target folder"));
+                        continue;
+                    }
+                    match write_out(&dest, &bytes) {
+                        Ok(()) => extracted += 1,
+                        Err(err) => {
+                            failed += 1;
+                            errors.push(format!("{file}: {err}"));
+                        }
+                    }
+                }
+                Err(err) => {
+                    failed += 1;
+                    errors.push(format!("{label}: {err}"));
+                }
+            }
+        }
+        Ok(BatchExtractResultDto {
+            extracted,
+            failed,
+            errors,
+            out_dir: Some(canon_out.display().to_string()),
+            canceled: false,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn studio_read_rpf_entry_page(
+    archive_path: Option<String>,
+    entry_path: Option<String>,
+    archive_chain: Option<Vec<String>>,
+    entry_index: Option<usize>,
+    offset: u64,
+    length: usize,
+    state: tauri::State<'_, StudioState>,
+) -> Result<RpfEntryPageDto, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let chain = resolve_chain(archive_path.as_deref(), archive_chain.as_deref())?;
+        let game = game_from(&state)?;
+        let session = session(&state, &game)?;
+        let idx = resolve_entry_index(&session, &chain, entry_path.as_deref(), entry_index)?;
+        let (_a, _e, bytes, _ext, _file) = shared_entry(&session, &chain, idx)?;
+        Ok(format_entry_page(&bytes, offset, length))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub fn studio_list_staged(state: tauri::State<'_, StudioState>) -> Result<Vec<StagedChangeDto>, String> {
     staged_list(&state)
 }
@@ -2807,5 +3515,203 @@ mod package_tests {
         assert!(seen.contains("demo/vise.mod.json"));
         drop(zip);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn vpatch_diff_stages_stackable_scalar_and_array_ops() {
+        let stock = r#"<?xml version="1.0" encoding="UTF-8"?>
+<CHandlingDataMgr>
+  <HandlingData>
+    <Item type="CHandlingData">
+      <handlingName>COMET</handlingName>
+      <fMass value="1450.0" />
+      <fBrakeForce value="0.85" />
+    </Item>
+    <Item type="CHandlingData">
+      <handlingName>BANSHEE</handlingName>
+      <fMass value="1380.0" />
+    </Item>
+  </HandlingData>
+</CHandlingDataMgr>"#;
+        let edited = r#"<?xml version="1.0" encoding="UTF-8"?>
+<CHandlingDataMgr>
+  <HandlingData>
+    <Item type="CHandlingData">
+      <handlingName>COMET</handlingName>
+      <fMass value="1625.0" />
+      <fBrakeForce value="0.95" />
+      <fTractionCurveMax value="2.8" />
+    </Item>
+  </HandlingData>
+</CHandlingDataMgr>"#;
+
+        let (rel, json, op_count) = build_xml_vpatch(
+            stock,
+            edited,
+            "common:/data/handling.meta",
+            "data/handling.meta",
+            Some("comet-tune"),
+            Some(150),
+        )
+        .expect("stackable vpatch diff");
+        assert_eq!(rel, "patches/handling.vpatch.json");
+        assert_eq!(op_count, 4);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["schema"], "vise.xml_patch.v1");
+        assert_eq!(parsed["mod"], "comet-tune");
+        assert_eq!(parsed["priority"], 150);
+        assert_eq!(parsed["target"], "common:/data/handling.meta");
+        let ops = parsed["ops"].as_array().unwrap();
+        assert_eq!(ops.len(), 4);
+        assert!(ops.iter().any(|o| o["op"] == "set_attr"
+            && o["path"] == "CHandlingDataMgr/HandlingData/Item[handlingName=COMET]/fMass"
+            && o["value"] == "1625.0"));
+        assert!(ops.iter().any(|o| o["op"] == "set_attr"
+            && o["path"] == "CHandlingDataMgr/HandlingData/Item[handlingName=COMET]/fBrakeForce"
+            && o["value"] == "0.95"));
+        assert!(ops.iter().any(|o| o["op"] == "append_child"
+            && o["path"] == "CHandlingDataMgr/HandlingData/Item[handlingName=COMET]"
+            && o["xml"].as_str().is_some_and(|x| x.contains("fTractionCurveMax"))));
+        assert!(ops.iter().any(|o| o["op"] == "remove_node"
+            && o["path"] == "CHandlingDataMgr/HandlingData/Item[handlingName=BANSHEE]"));
+    }
+
+    #[test]
+    fn vpatch_diff_rejects_structural_root_changes_with_fallback_guidance() {
+        let stock = r#"<CHandlingDataMgr version="1"><HandlingData/></CHandlingDataMgr>"#;
+        let renamed_root = r#"<OtherRoot version="1"><HandlingData/></OtherRoot>"#;
+        let err_rename = build_xml_vpatch(
+            stock,
+            renamed_root,
+            "common:/data/handling.meta",
+            "handling.meta",
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err_rename.contains("Full Replace"),
+            "expected fallback guidance, got: {err_rename}"
+        );
+
+        let removed_root_attr = r#"<CHandlingDataMgr><HandlingData/></CHandlingDataMgr>"#;
+        let err_attr = build_xml_vpatch(
+            stock,
+            removed_root_attr,
+            "common:/data/handling.meta",
+            "handling.meta",
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err_attr.contains("Full Replace"),
+            "expected fallback guidance, got: {err_attr}"
+        );
+
+        let err_noop = build_xml_vpatch(
+            stock,
+            stock,
+            "common:/data/handling.meta",
+            "handling.meta",
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err_noop.contains("No XML differences"), "{err_noop}");
+
+        assert_eq!(safe_vpatch_stem("data/CON.meta"), "patch_con");
+        assert_eq!(safe_vpatch_stem("x64/TimeCycle Mods (1).xml"), "timecycle_mods_1");
+    }
+
+    #[test]
+    fn override_rel_path_blocks_traversal_and_unsafe_paths() {
+        for bad in [
+            "",
+            "../evil.meta",
+            "overrides/../../etc/passwd",
+            "overrides/./handling.meta",
+            "overrides//handling.meta",
+            "/overrides/handling.meta",
+            "C:/Windows/win.ini",
+            "vise.mod.json",
+            "overrides/con.meta",
+            "overrides/LPT1.xml",
+            "overrides/payload.exe",
+            "overrides/inject.dll",
+            "unknown_root/handling.meta",
+            "overrides",
+        ] {
+            assert!(
+                validate_override_rel_path(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        assert_eq!(
+            validate_override_rel_path(r"overrides\common\data\handling.meta").unwrap(),
+            "overrides/common/data/handling.meta"
+        );
+        assert_eq!(
+            validate_override_rel_path("stream/comet.zft").unwrap(),
+            "stream/comet.zft"
+        );
+        assert_eq!(
+            validate_override_rel_path("overrides/x64/audio/sfx/engine.awc").unwrap(),
+            "overrides/x64/audio/sfx/engine.awc"
+        );
+    }
+
+    #[test]
+    fn hex_entry_page_paginates_clamps_and_detects_text() {
+        // Large text payload well past the old 2 KiB cap
+        let mut text_buf = Vec::new();
+        for i in 0..4000 {
+            text_buf.extend_from_slice(format!("<Item idx=\"{i:04}\" />\n").as_bytes());
+        }
+        let page0 = format_entry_page(&text_buf, 0, 4096);
+        assert_eq!(page0.total_bytes, text_buf.len() as u64);
+        assert_eq!(page0.offset, 0);
+        assert_eq!(page0.length, 4096);
+        assert_eq!(page0.hex_lines.len(), 256);
+        assert!(page0.hex_lines[0].starts_with("00000000  "));
+        assert!(page0.hex_lines[0].contains("|<Item idx=\"0000\"|"));
+        assert!(page0.is_text);
+        assert!(page0.utf8_preview.starts_with("<Item idx=\"0000\" />"));
+
+        // Second page past 4 KiB and clamped > 64 KiB request
+        let clamped = format_entry_page(&text_buf, 4096, 256 * 1024);
+        assert_eq!(clamped.offset, 4096);
+        assert_eq!(clamped.length, MAX_HEX_PAGE_BYTES);
+        assert!(clamped.hex_lines[0].starts_with("00001000  "));
+        assert!(clamped.is_text);
+
+        // Offset past EOF clamps cleanly
+        let eof = format_entry_page(&text_buf, u64::MAX, 4096);
+        assert_eq!(eof.offset, text_buf.len() as u64);
+        assert_eq!(eof.length, 0);
+        assert!(eof.hex_lines.is_empty());
+
+        // Binary payload with NUL bytes sets is_text = false
+        let binary = vec![0x50, 0x53, 0x49, 0x4E, 0x00, 0xFF, 0x01, 0x41];
+        let bin_page = format_entry_page(&binary, 0, 64);
+        assert!(!bin_page.is_text);
+        assert_eq!(bin_page.hex_lines.len(), 1);
+        assert!(bin_page.hex_lines[0].contains("|PSIN...A|"));
+    }
+
+    #[test]
+    fn batch_extract_sanitizes_entry_paths_against_traversal() {
+        assert_eq!(
+            sanitize_extract_rel_path("../../evil/handling.meta", 3),
+            PathBuf::from("evil").join("handling.meta")
+        );
+        assert_eq!(
+            sanitize_extract_rel_path(r"C:\secret\con.meta", 4),
+            PathBuf::from("C").join("secret").join("_con.meta")
+        );
+        assert_eq!(
+            sanitize_extract_rel_path(".../..", 7),
+            PathBuf::from("entry_7.bin")
+        );
     }
 }

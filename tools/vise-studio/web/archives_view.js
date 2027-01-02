@@ -19,7 +19,114 @@ export function mount(ctx, options = {}) {
     timer,
     placementLife,
     configLife,
+    dictDropLife,
+    tableDropLife,
     documentOpen = false;
+  function extractPngPathFromDrop(event) {
+    const dt = event?.dataTransfer;
+    if (!dt) return null;
+    if (dt.files?.length) {
+      for (const file of dt.files) {
+        const candidate = file.path || file.name || "";
+        if (/\.png$/i.test(candidate)) return candidate;
+      }
+    }
+    const raw = dt.getData("text/uri-list") || dt.getData("text/plain") || "";
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      let cleaned = trimmed;
+      if (cleaned.startsWith("file:///")) {
+        try { cleaned = decodeURIComponent(cleaned.slice(8)); } catch {}
+      } else if (cleaned.startsWith("file://")) {
+        try { cleaned = decodeURIComponent(cleaned.slice(7)); } catch {}
+      }
+      if (/\.png$/i.test(cleaned)) return cleaned;
+    }
+    return null;
+  }
+  function attachTauriPngDrop(targetScope, { onEnter, onLeave, onDrop }) {
+    const api = window.__TAURI_INTERNALS__;
+    if (!api?.invoke || !api?.transformCallback) return;
+    const unsubs = [];
+    let disposed = false;
+    const listen = async (eventName, fn) => {
+      const handler = api.transformCallback((message) => {
+        if (!disposed) fn(message?.payload || {});
+      });
+      try {
+        const eventId = await api.invoke("plugin:event|listen", {
+          event: eventName,
+          target: { kind: "Any" },
+          handler,
+        });
+        if (disposed) {
+          api.unregisterCallback?.(handler);
+          api.invoke("plugin:event|unlisten", { event: eventName, eventId }).catch(() => {});
+          return;
+        }
+        unsubs.push(() => {
+          api.unregisterCallback?.(handler);
+          api.invoke("plugin:event|unlisten", { event: eventName, eventId }).catch(() => {});
+        });
+      } catch {
+        api.unregisterCallback?.(handler);
+      }
+    };
+    listen("tauri://drag-enter", (p) => onEnter?.(p));
+    listen("tauri://drag-over", (p) => onEnter?.(p));
+    listen("tauri://drag-leave", () => onLeave?.());
+    listen("tauri://drag-drop", (p) => {
+      onLeave?.();
+      const png = (p.paths || []).find((path) => /\.png$/i.test(path));
+      if (png) onDrop?.(png, p.position || null);
+      else if (p.paths?.length) ctx.toast("Drop a .png file to stage a texture replacement.");
+    });
+    targetScope.add(() => {
+      disposed = true;
+      while (unsubs.length) unsubs.pop()();
+    });
+  }
+  function formatFallbackPage(rawBytes, totalSize, offset, length) {
+    const data = rawBytes || [];
+    const total = Number(totalSize ?? data.length);
+    const start = Math.max(0, Math.min(Number(offset || 0), data.length));
+    const end = Math.min(data.length, start + (length || 4096));
+    const slice = data.slice(start, end);
+    const hexLines = [];
+    for (let rel = 0; rel < slice.length; rel += 16) {
+      const row = slice.slice(rel, rel + 16);
+      let line = (start + rel).toString(16).toUpperCase().padStart(8, "0") + "  ";
+      for (let i = 0; i < 16; i++) {
+        if (i === 8) line += " ";
+        line += i < row.length ? row[i].toString(16).toUpperCase().padStart(2, "0") + " " : "   ";
+      }
+      line += " |";
+      for (const b of row) line += b >= 0x20 && b < 0x7f ? String.fromCharCode(b) : ".";
+      line += "|";
+      hexLines.push(line);
+    }
+    const bytesU8 = new Uint8Array(slice);
+    const isText = !slice.includes(0) && slice.every((b) => b === 9 || b === 10 || b === 13 || (b >= 32 && b < 127));
+    return {
+      totalBytes: total,
+      offset: start,
+      length: slice.length,
+      hexLines,
+      utf8Preview: new TextDecoder("utf-8", { fatal: false }).decode(bytesU8),
+      isText,
+    };
+  }
+  function parseOffsetInput(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return null;
+    const v = /^0x[0-9a-f]+$/i.test(s)
+      ? Number.parseInt(s.slice(2), 16)
+      : /^\d+$/.test(s)
+        ? Number.parseInt(s, 10)
+        : Number.NaN;
+    return Number.isFinite(v) && v >= 0 ? v : null;
+  }
   search.placeholder = "Search archive by name, ext, or 0x hash (/)";
   search.setAttribute("aria-label", "Search archives");
   bar.append(crumbs, search, pills);
@@ -61,6 +168,32 @@ export function mount(ctx, options = {}) {
     }
     return `overrides/${e.name}`;
   }
+  function openInTextureStudio(e) {
+    return ctx.show("textures", {
+      pool: {
+        name: e.name,
+        path: e.name,
+        dictionary: { archiveChain: [...chain], entryIndex: e.entryIndex },
+      },
+    });
+  }
+  async function overrideEntry(e, customPath) {
+    const targetRelPath = String(customPath || suggestedVfsPath(e)).trim();
+    if (!targetRelPath) {
+      ctx.toast("Enter a package-relative VFS override path.");
+      return null;
+    }
+    const res = await ctx.invoke("studio_stage_rpf_entry_as_override", {
+      archivePath: chain.join("::"),
+      entryPath: e.name || "#" + e.entryIndex,
+      archiveChain: [...chain],
+      entryIndex: e.entryIndex,
+      targetRelPath,
+    });
+    await ctx.refreshStaged();
+    ctx.toast("Staged override: " + (res?.target || targetRelPath));
+    return res;
+  }
   function inspectEntry(e) {
     if (!chain.length) {
       ctx.inspect(e.name, {
@@ -73,8 +206,12 @@ export function mount(ctx, options = {}) {
     }
     const vfsPath = suggestedVfsPath(e);
     const actions = [
+      ["Override in Mod", () => overrideEntry(e, vfsPath)],
       ["Copy VFS Path", async () => { await copy(vfsPath); ctx.toast("Copied " + vfsPath); }],
     ];
+    if (e.ext?.toLowerCase() === "ztd") {
+      actions.push(["Open in Texture Studio", () => openInTextureStudio(e)]);
+    }
     if (e.hash64) {
       actions.push(["Copy Hash64", async () => { await copy(e.hash64); ctx.toast("Copied " + e.hash64); }]);
     }
@@ -146,6 +283,8 @@ export function mount(ctx, options = {}) {
   async function documentView(e, initialTab) {
     placementLife?.dispose();
     configLife?.dispose();
+    dictDropLife?.dispose();
+    tableDropLife?.dispose();
     const id = ++seq;
     documentOpen = true;
     ctx.inspect(null);
@@ -169,6 +308,7 @@ export function mount(ctx, options = {}) {
       body.replaceChildren();
       const toolbar = el("div", "toolbar"),
         editor = el("textarea", "xml-editor pane-scroll"),
+        hexControls = el("div", "hex-pager"),
         hex = el("pre", "hex-view pane-scroll"),
         feedback = el("div", "inline-feedback");
       editor.setAttribute("aria-label", "XML editor");
@@ -190,20 +330,128 @@ export function mount(ctx, options = {}) {
       editor.spellcheck = false;
       editor.readOnly =
         isHugeXml || !(d.text?.trim() ? d.editable : explained.editable);
-      hex.textContent = (d.hexBytes || []).reduce(
-        (out, b, i) =>
-          out +
-          (i % 16 === 0
-            ? (i ? "\n" : "") + i.toString(16).padStart(8, "0") + "  "
-            : "") +
-          b.toString(16).padStart(2, "0") +
-          " ",
-        "",
+
+      let hexOffset = 0,
+        hexPageSize = 4096,
+        hexTotal = Number(d.size || d.hexBytes?.length || 0),
+        hexMode = "hex",
+        hexLoaded = false,
+        hexSeq = 0,
+        lastHexPage = null;
+      const hexPrev = button("Prev", () =>
+          loadHexPage(Math.max(0, hexOffset - hexPageSize)),
+        ),
+        hexNext = button("Next", () =>
+          loadHexPage(Math.min(Math.max(0, hexTotal - 1), hexOffset + hexPageSize)),
+        ),
+        hexInfo = el("span", "hex-page-info mono muted", ""),
+        hexOffsetInput = el("input", "hex-offset-input"),
+        hexGoBtn = button("Go", () => {
+          const parsed = parseOffsetInput(hexOffsetInput.value);
+          if (parsed === null) {
+            ctx.toast("Enter a byte offset (e.g. 0x1000 or 4096).");
+            return;
+          }
+          loadHexPage(parsed);
+        }),
+        hexSizeSelect = el("select", "hex-size-select"),
+        hexModeBtn = button("UTF-8 Text", () => {
+          hexMode = hexMode === "hex" ? "utf8" : "hex";
+          renderHexPage();
+        }),
+        hexKindBadge = el("span", "pill hex-kind-badge", "Binary");
+      hexOffsetInput.placeholder = "0x0 offset";
+      hexOffsetInput.setAttribute("aria-label", "Go to hex offset");
+      hexOffsetInput.onkeydown = (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          hexGoBtn.click();
+        }
+      };
+      hexSizeSelect.setAttribute("aria-label", "Hex page size");
+      for (const [val, label] of [
+        [4096, "4 KiB"],
+        [16384, "16 KiB"],
+        [65536, "64 KiB"],
+      ]) {
+        const o = el("option", "", label);
+        o.value = String(val);
+        hexSizeSelect.append(o);
+      }
+      hexSizeSelect.value = String(hexPageSize);
+      hexSizeSelect.onchange = () => {
+        hexPageSize = Number(hexSizeSelect.value) || 4096;
+        loadHexPage(hexOffset);
+      };
+      hexModeBtn.setAttribute("aria-label", "Toggle Hex or UTF-8 mode");
+      hexModeBtn.setAttribute("aria-pressed", "false");
+      hexControls.append(
+        hexPrev,
+        hexNext,
+        hexInfo,
+        hexOffsetInput,
+        hexGoBtn,
+        hexSizeSelect,
+        hexModeBtn,
+        hexKindBadge,
       );
-      const shown = d.hexBytes?.length || 0;
-      if (shown < d.size)
-        hex.prepend(el("span", "muted", `Preview truncated. Showing ${bytes(shown)} of ${bytes(d.size)}.\n\n`));
+      hexControls.hidden = true;
       hex.hidden = true;
+
+      function renderHexPage() {
+        const page = lastHexPage;
+        const isUtf8 = hexMode === "utf8";
+        hexModeBtn.textContent = isUtf8 ? "Hex + ASCII" : "UTF-8 Text";
+        hexModeBtn.setAttribute("aria-pressed", String(isUtf8));
+        hex.dataset.mode = hexMode;
+        if (!page) return;
+        hexTotal = Number(page.totalBytes ?? hexTotal);
+        hexOffset = Number(page.offset ?? 0);
+        hexKindBadge.textContent = page.isText ? "UTF-8 Text" : "Binary";
+        const end = hexOffset + (page.length || 0);
+        const pageIdx = Math.floor(hexOffset / hexPageSize) + 1;
+        const pageTotal = Math.max(1, Math.ceil(Math.max(1, hexTotal) / hexPageSize));
+        hexInfo.textContent = hexTotal
+          ? `0x${hexOffset.toString(16).toUpperCase().padStart(8, "0")}–0x${Math.max(hexOffset, end - 1).toString(16).toUpperCase().padStart(8, "0")} / ${bytes(hexTotal)} (Page ${pageIdx}/${pageTotal})`
+          : "0 B (empty)";
+        hexPrev.disabled = hexOffset <= 0;
+        hexNext.disabled = end >= hexTotal;
+        hexOffsetInput.value = "0x" + hexOffset.toString(16).toUpperCase();
+        hex.textContent = isUtf8
+          ? (page.utf8Preview || "(empty page)")
+          : ((page.hexLines || []).join("\n") || "(empty page)");
+      }
+      async function loadHexPage(nextOffset) {
+        const req = ++hexSeq;
+        hexPrev.disabled = hexNext.disabled = true;
+        hex.textContent = "Loading page...";
+        const clamped = Math.max(0, Math.floor(nextOffset || 0));
+        try {
+          const page = await ctx.invoke("studio_read_rpf_entry_page", {
+            archivePath: chain.join("::"),
+            entryPath: e.name || "#" + e.entryIndex,
+            archiveChain: [...chain],
+            entryIndex: e.entryIndex,
+            offset: clamped,
+            length: hexPageSize,
+          });
+          if (!life.alive || id !== seq || req !== hexSeq) return;
+          lastHexPage = page;
+          renderHexPage();
+        } catch (err) {
+          if (!life.alive || id !== seq || req !== hexSeq) return;
+          const msg = String(err?.message || err);
+          if (msg.includes("requires the desktop backend")) {
+            lastHexPage = formatFallbackPage(d.hexBytes, d.size, clamped, hexPageSize);
+            renderHexPage();
+          } else {
+            hex.textContent = "Hex page unavailable: " + msg;
+            hexPrev.disabled = hexOffset <= 0;
+            hexNext.disabled = hexOffset + hexPageSize >= hexTotal;
+          }
+        }
+      }
+
       const visual = el("div", "config-visual pane-scroll");
       visual.hidden = true;
       const placements = el("div", "placements-host");
@@ -212,6 +460,7 @@ export function mount(ctx, options = {}) {
         visual.hidden = tab !== "visual";
         if (xmlNotice) xmlNotice.hidden = tab !== "xml";
         editor.hidden = tab !== "xml";
+        hexControls.hidden = tab !== "hex";
         hex.hidden = tab !== "hex";
         placements.hidden = tab !== "placements";
         toolbar
@@ -219,6 +468,10 @@ export function mount(ctx, options = {}) {
           .forEach((b) =>
             b.setAttribute("aria-selected", String(b.dataset.tab === tab)),
           );
+        if (tab === "hex" && !hexLoaded) {
+          hexLoaded = true;
+          loadHexPage(0);
+        }
       };
       const tabButton = (label, tab) => {
         const b = button(label, () => selectTab(tab));
@@ -247,9 +500,42 @@ export function mount(ctx, options = {}) {
           }),
         "accent",
       );
+      stage.title = "Stage XML Edit (Full Replace)";
       stage.disabled = true;
-      editor.oninput = () =>
-        (stage.disabled = editor.readOnly || editor.value === originalXml);
+      const stageVpatch = button(
+        "Stage .vpatch.json Diff",
+        () =>
+          ctx.run(async () => {
+            stageVpatch.disabled = true;
+            try {
+              const res = await ctx.invoke("studio_stage_xml_vpatch", {
+                ...args(e),
+                archivePath: chain.join("::"),
+                entryPath: e.name || "#" + e.entryIndex,
+                xmlText: editor.value,
+              });
+              if (!life.alive || id !== seq) return;
+              await ctx.refreshStaged();
+              const count = res?.opCount ?? 0;
+              const rel = res?.stagedRel || `patches/${d.name}.vpatch.json`;
+              feedback.textContent = `Staged ${rel} (${count} diff op${count === 1 ? "" : "s"})`;
+              ctx.toast(feedback.textContent);
+            } catch (err) {
+              if (!life.alive || id !== seq) return;
+              feedback.textContent =
+                "VPatch unavailable: " + String(err.message || err);
+              ctx.toast(feedback.textContent);
+              stageVpatch.disabled = false;
+            }
+          }),
+      );
+      stageVpatch.title = "Stage stackable vise.xml_patch.v1 diff against stock entry";
+      stageVpatch.disabled = true;
+      editor.oninput = () => {
+        const unchanged = editor.readOnly || editor.value === originalXml;
+        stage.disabled = unchanged;
+        stageVpatch.disabled = unchanged;
+      };
       toolbar.append(
         button("Back to archive", () => {
           life.ready = load();
@@ -258,6 +544,8 @@ export function mount(ctx, options = {}) {
         tabButton("XML / Meta", "xml"),
         tabButton("Hex", "hex"),
         stage,
+        stageVpatch,
+        button("Override in Mod", () => ctx.run(() => overrideEntry(e))),
         button("Extract File", () => ctx.run(() => extract(e))),
       );
       if (isZmap)
@@ -272,6 +560,7 @@ export function mount(ctx, options = {}) {
         visual,
         ...(xmlNotice ? [xmlNotice] : []),
         editor,
+        hexControls,
         hex,
         placements,
         feedback,
@@ -283,6 +572,7 @@ export function mount(ctx, options = {}) {
               ? xml.slice(0, PREVIEW_XML_BYTES)
               : xml;
           stage.disabled = true;
+          stageVpatch.disabled = editor.readOnly || editor.value === originalXml;
         });
       selectTab(
         initialTab ||
@@ -306,8 +596,12 @@ export function mount(ctx, options = {}) {
           Format: d.format,
           Size: bytes(d.size),
           Editable: d.editable ? "Yes" : "No",
+          "VFS Override": suggestedVfsPath(e),
         },
-        [["Extract File", () => extract(e)]],
+        [
+          ["Override in Mod", () => overrideEntry(e)],
+          ["Extract File", () => extract(e)],
+        ],
       );
     } catch (err) {
       if (life.alive && id === seq)
@@ -322,6 +616,8 @@ export function mount(ctx, options = {}) {
   async function dictionary(e) {
     placementLife?.dispose();
     configLife?.dispose();
+    dictDropLife?.dispose();
+    tableDropLife?.dispose();
     const id = ++seq;
     documentOpen = true;
     body.replaceChildren(el("div", "empty", "Reading texture dictionary..."));
@@ -330,29 +626,52 @@ export function mount(ctx, options = {}) {
       if (!life.alive || id !== seq) return;
       breadcrumbs(e.name);
       body.replaceChildren();
-      const list = el("div", "dictionary-list"),
-        surface = el("div", "dictionary-surface"),
+      const dictBar = el("div", "toolbar"),
+        list = el("div", "dictionary-list"),
+        surface = el("div", "dictionary-surface drop-target"),
+        dropOverlay = el("div", "dropzone-overlay", "Drop PNG to replace texture"),
         canvas = el("canvas"),
-        status = el("p", "muted");
-      surface.append(canvas, status);
-      body.append(
-        button("Back to archive", () => {
-          life.ready = load();
-        }),
-        list,
-        surface,
-      );
+        status = el("p", "muted"),
+        dropHint = el("p", "muted dropzone-hint", "Drag & drop a .png onto any texture row or preview surface to stage a replacement.");
+      dropOverlay.hidden = true;
+      surface.append(canvas, status, dropOverlay, dropHint);
+      body.append(dictBar, list, surface);
+      const textures = d.textures || d.entries || [];
       let selected = 0,
+        selectedTex = textures[0] || null,
         decodeSeq = 0;
+      async function stageZtdPng(targetTex, pngPath) {
+        if (!targetTex) {
+          ctx.toast("Select a texture to replace.");
+          return;
+        }
+        if (!/\.png$/i.test(pngPath || "")) {
+          ctx.toast("Drop a .png file to replace " + (targetTex.name || "texture") + ".");
+          return;
+        }
+        const res = await ctx.invoke("studio_stage_ztd_texture_replace", {
+          ...args(e),
+          textureName: targetTex.name,
+          textureIndex: targetTex.index ?? selected,
+          pngPath,
+        });
+        if (!life.alive || id !== seq) return;
+        await ctx.refreshStaged();
+        ctx.toast(`Staged .ztd replace: ${targetTex.name || res?.title || e.name}`);
+      }
       async function decode(t, i) {
         const request = ++decodeSeq;
+        selected = t.index ?? i;
+        selectedTex = t;
+        list.querySelectorAll(".ztd-tex-row").forEach((n) =>
+          n.classList.toggle("active", Number(n.dataset.textureIndex) === selected),
+        );
         const payload = await ctx.invoke("studio_decode_ztd_texture_vimg1", {
           ...args(e),
-          textureIndex: t.index ?? i,
+          textureIndex: selected,
           maxDim: 1024,
         });
         if (!life.alive || id !== seq || request !== decodeSeq) return;
-        selected = t.index ?? i;
         const img = decodeImage(payload);
         canvas.width = img.width;
         canvas.height = img.height;
@@ -360,21 +679,109 @@ export function mount(ctx, options = {}) {
           .getContext("2d")
           .putImageData(new ImageData(img.rgba, img.width, img.height), 0, 0);
         status.textContent = `${t.name || "Texture " + i} \u00b7 ${img.width} \u00d7 ${img.height}`;
-        ctx.inspect(e.name, {
-          Texture: t.name || i,
-          Dimensions: `${img.width} \u00d7 ${img.height}`,
-          Format: img.format,
-        });
+        dropOverlay.textContent = `Drop PNG to replace ${t.name || "Texture " + i}`;
+        ctx.inspect(
+          e.name,
+          {
+            Texture: t.name || i,
+            Dimensions: `${img.width} \u00d7 ${img.height}`,
+            Format: img.format,
+            "VFS Override": suggestedVfsPath(e),
+          },
+          [
+            ["Open in Texture Studio", () => openInTextureStudio(e)],
+            ["Override in Mod", () => overrideEntry(e)],
+          ],
+        );
       }
-      const textures = d.textures || d.entries || [];
-      textures.forEach((t, i) =>
-        list.append(
-          button(t.name || t.keyHex || "Texture " + i, () =>
-            ctx.run(() => decode(t, i)),
-          ),
+      textures.forEach((t, i) => {
+        const rowBtn = button(
+          t.name || t.keyHex || "Texture " + i,
+          () => ctx.run(() => decode(t, i)),
+          "ztd-tex-row drop-target",
+        );
+        rowBtn.dataset.textureIndex = String(t.index ?? i);
+        rowBtn.dataset.textureName = t.name || "";
+        rowBtn.title = `Click to preview · Drop .png here to replace ${t.name || "Texture " + i}`;
+        rowBtn.ondragover = (ev) => {
+          ev.preventDefault();
+          rowBtn.classList.add("drop-active");
+        };
+        rowBtn.ondragleave = () => rowBtn.classList.remove("drop-active");
+        rowBtn.ondrop = (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          rowBtn.classList.remove("drop-active");
+          const png = extractPngPathFromDrop(ev);
+          if (!png) {
+            ctx.toast("Drop a .png file to replace " + (t.name || "this texture") + ".");
+            return;
+          }
+          ctx.run(() => stageZtdPng(t, png));
+        };
+        list.append(rowBtn);
+      });
+      surface.ondragover = (ev) => {
+        ev.preventDefault();
+        surface.classList.add("drop-active");
+        dropOverlay.hidden = false;
+      };
+      surface.ondragleave = (ev) => {
+        if (ev.target === surface || !surface.contains(ev.relatedTarget)) {
+          surface.classList.remove("drop-active");
+          dropOverlay.hidden = true;
+        }
+      };
+      surface.ondrop = (ev) => {
+        ev.preventDefault();
+        surface.classList.remove("drop-active");
+        dropOverlay.hidden = true;
+        const png = extractPngPathFromDrop(ev);
+        if (!png) {
+          ctx.toast("Drop a .png file to replace " + (selectedTex?.name || "this texture") + ".");
+          return;
+        }
+        ctx.run(() => stageZtdPng(selectedTex, png));
+      };
+      dictDropLife = scope(el("div"));
+      attachTauriPngDrop(dictDropLife, {
+        onEnter: () => {
+          surface.classList.add("drop-active");
+          dropOverlay.hidden = false;
+        },
+        onLeave: () => {
+          surface.classList.remove("drop-active");
+          dropOverlay.hidden = true;
+          list.querySelectorAll(".drop-active").forEach((n) => n.classList.remove("drop-active"));
+        },
+        onDrop: (pngPath, pos) => {
+          let targetTex = selectedTex;
+          if (pos && typeof pos.x === "number" && typeof pos.y === "number") {
+            const hit = document.elementFromPoint(pos.x, pos.y)?.closest?.(".ztd-tex-row");
+            if (hit) {
+              const hitIdx = Number(hit.dataset.textureIndex);
+              const found = textures.find((tx, idx) => (tx.index ?? idx) === hitIdx);
+              if (found) targetTex = found;
+            }
+          }
+          ctx.run(() => stageZtdPng(targetTex, pngPath));
+        },
+      });
+      dictBar.append(
+        button("Back to archive", () => {
+          life.ready = load();
+        }),
+        button("Open in Texture Studio", () => ctx.run(() => openInTextureStudio(e))),
+        button("Override in Mod", () => ctx.run(() => overrideEntry(e))),
+        button("Replace PNG...", () =>
+          ctx.run(async () => {
+            const pngPath = await ctx.invoke("pick_file", {
+              title: "Choose PNG to replace " + (selectedTex?.name || "texture"),
+              extensions: ["png"],
+            });
+            if (pngPath) await stageZtdPng(selectedTex, pngPath);
+          }),
         ),
-      );
-      surface.append(
         button(
           "Export PNG",
           () =>
@@ -398,6 +805,8 @@ export function mount(ctx, options = {}) {
   async function load() {
     placementLife?.dispose();
     configLife?.dispose();
+    dictDropLife?.dispose();
+    tableDropLife?.dispose();
     const id = ++seq;
     documentOpen = false;
     ctx.inspect(null);
@@ -459,12 +868,136 @@ export function mount(ctx, options = {}) {
           (!chain.length || kind === "all" || e.kind === kind),
       );
       const effectiveTotal = serverPaged ? total : visible.length;
-      const table = el("table", "archive-table"),
+      const inArchive = chain.length > 0;
+      const table = el("table", inArchive ? "archive-table has-select" : "archive-table"),
         thead = el("thead"),
         tr = el("tr"),
         tbody = el("tbody"),
         moreBar = el("div", "table-load-more");
       moreBar.hidden = true;
+
+      const selectedMap = new Map();
+      const renderedItems = [];
+      const rowCheckboxes = new Map();
+      let lastCheckedPos = -1;
+      let focusedEntry = null;
+      let selectAllBox = null;
+      const batchBar = el("div", "archive-batch-bar");
+      const batchCount = el("span", "archive-batch-count muted", "0 selected");
+      const overrideInput = el("input", "archive-override-input");
+      overrideInput.placeholder = "overrides/... or stream/...";
+      overrideInput.setAttribute("aria-label", "VFS override target");
+      const overrideBtn = button(
+        "Override in Mod",
+        () =>
+          ctx.run(async () => {
+            const chosen = [...selectedMap.values()];
+            if (chosen.length > 1) {
+              let ok = 0;
+              for (const item of chosen) {
+                await overrideEntry(item, suggestedVfsPath(item));
+                ok++;
+              }
+              ctx.toast(`Staged ${ok} VFS override${ok === 1 ? "" : "s"} into mod.`);
+              return;
+            }
+            const target = chosen[0] || focusedEntry;
+            if (!target) {
+              ctx.toast("Select or focus an entry to override.");
+              return;
+            }
+            await overrideEntry(target, overrideInput.value || suggestedVfsPath(target));
+          }),
+        "accent",
+      );
+      const batchExtractBtn = button("Batch Extract Selected", () =>
+        ctx.run(async () => {
+          const chosen = [...selectedMap.values()];
+          if (!chosen.length) {
+            ctx.toast("Check one or more entries first.");
+            return;
+          }
+          const r = await ctx.invoke("studio_batch_extract_rpf_entries", {
+            archivePath: chain.join("::"),
+            archiveChain: [...chain],
+            entryPaths: chosen.map((it) => it.name || "#" + it.entryIndex),
+            entryIndices: chosen.map((it) => it.entryIndex),
+            outDir: null,
+          });
+          if (!life.alive || id !== seq) return;
+          if (r?.canceled) {
+            ctx.toast("Batch extract canceled");
+            return;
+          }
+          const summary = `Extracted ${r?.extracted ?? 0} file${r?.extracted === 1 ? "" : "s"}${r?.failed ? `, ${r.failed} failed` : ""}`;
+          ctx.toast(r?.outDir ? `${summary} -> ${r.outDir}` : summary);
+        }),
+      );
+      const clearSelBtn = button("Clear Selection", () => {
+        selectedMap.clear();
+        for (const cb of rowCheckboxes.values()) {
+          cb.checked = false;
+          cb.closest("tr")?.classList.remove("is-selected");
+        }
+        lastCheckedPos = -1;
+        syncBatchBar();
+      });
+      batchBar.append(batchCount, overrideInput, overrideBtn, batchExtractBtn, clearSelBtn);
+      function syncBatchBar() {
+        const count = selectedMap.size;
+        batchCount.textContent = `${count} selected`;
+        batchExtractBtn.disabled = count === 0;
+        clearSelBtn.hidden = count === 0;
+        if (count === 1) {
+          const [only] = selectedMap.values();
+          overrideInput.value = suggestedVfsPath(only);
+          overrideInput.disabled = false;
+          overrideBtn.disabled = false;
+          overrideBtn.textContent = "Override in Mod";
+        } else if (count > 1) {
+          overrideInput.value = `${count} entries -> suggested VFS paths`;
+          overrideInput.disabled = true;
+          overrideBtn.disabled = false;
+          overrideBtn.textContent = `Override ${count} in Mod`;
+        } else if (focusedEntry) {
+          overrideInput.value = suggestedVfsPath(focusedEntry);
+          overrideInput.disabled = false;
+          overrideBtn.disabled = false;
+          overrideBtn.textContent = "Override in Mod";
+        } else {
+          overrideInput.value = "";
+          overrideInput.disabled = false;
+          overrideBtn.disabled = true;
+          overrideBtn.textContent = "Override in Mod";
+        }
+        if (selectAllBox) {
+          const totalBoxes = rowCheckboxes.size;
+          selectAllBox.checked = totalBoxes > 0 && count === totalBoxes;
+          selectAllBox.indeterminate = count > 0 && count < totalBoxes;
+        }
+      }
+      if (inArchive) {
+        const thSel = el("th", "col-select");
+        selectAllBox = el("input");
+        selectAllBox.type = "checkbox";
+        selectAllBox.setAttribute("aria-label", "Select all entries");
+        selectAllBox.onchange = () => {
+          const check = selectAllBox.checked;
+          selectedMap.clear();
+          renderedItems.forEach((item) => {
+            const cb = rowCheckboxes.get(item.entryIndex);
+            if (cb) {
+              cb.checked = check;
+              cb.closest("tr")?.classList.toggle("is-selected", check);
+            }
+            if (check) selectedMap.set(item.entryIndex, item);
+          });
+          syncBatchBar();
+        };
+        thSel.append(selectAllBox);
+        tr.append(thSel);
+        syncBatchBar();
+      }
       const sortColumns = [
         ["name", "Name"],
         ["ext", "Type"],
@@ -507,7 +1040,13 @@ export function mount(ctx, options = {}) {
       const makeRow = (e) => {
         const row = el("tr");
         row.tabIndex = 0;
-        row.onfocus = () => inspectEntry(e);
+        const rowPos = renderedItems.length;
+        renderedItems.push(e);
+        row.onfocus = () => {
+          focusedEntry = e;
+          inspectEntry(e);
+          if (inArchive && selectedMap.size === 0) syncBatchBar();
+        };
         row.onclick = () =>
           ctx.run(() =>
             chain.length
@@ -526,6 +1065,44 @@ export function mount(ctx, options = {}) {
             row.previousElementSibling?.focus();
           }
         };
+        if (inArchive) {
+          const selCell = el("td", "col-select");
+          const cb = el("input");
+          cb.type = "checkbox";
+          cb.setAttribute("aria-label", `Select ${e.name}`);
+          cb.checked = selectedMap.has(e.entryIndex);
+          cb.onclick = (event) => {
+            event.stopPropagation();
+            const checked = cb.checked;
+            if (event.shiftKey && lastCheckedPos >= 0) {
+              const lo = Math.min(lastCheckedPos, rowPos);
+              const hi = Math.max(lastCheckedPos, rowPos);
+              for (let idx = lo; idx <= hi; idx++) {
+                const target = renderedItems[idx];
+                const box = rowCheckboxes.get(target.entryIndex);
+                if (box) {
+                  box.checked = checked;
+                  box.closest("tr")?.classList.toggle("is-selected", checked);
+                }
+                if (checked) selectedMap.set(target.entryIndex, target);
+                else selectedMap.delete(target.entryIndex);
+              }
+            } else {
+              row.classList.toggle("is-selected", checked);
+              if (checked) selectedMap.set(e.entryIndex, e);
+              else selectedMap.delete(e.entryIndex);
+            }
+            lastCheckedPos = rowPos;
+            syncBatchBar();
+          };
+          rowCheckboxes.set(e.entryIndex, cb);
+          selCell.onclick = (event) => {
+            event.stopPropagation();
+            if (event.target !== cb) cb.click();
+          };
+          selCell.append(cb);
+          row.append(selCell);
+        }
         const nameCell = el("td", "asset-table-name", e.name);
         nameCell.title = e.hash64 ? `${e.name} (${e.hash64})` : e.name;
         row.append(
@@ -550,6 +1127,46 @@ export function mount(ctx, options = {}) {
           ),
         );
         row.append(action);
+        if (inArchive && e.ext?.toLowerCase() === "ztd") {
+          row.classList.add("ztd-drop-row");
+          row.dataset.ztdEntry = String(e.entryIndex);
+          row.title = `${e.name} · Drop a .png file onto this row to stage a texture replacement`;
+          row.ondragover = (ev) => {
+            ev.preventDefault();
+            row.classList.add("drop-active");
+          };
+          row.ondragleave = () => row.classList.remove("drop-active");
+          row.ondrop = (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            row.classList.remove("drop-active");
+            const pngPath = extractPngPathFromDrop(ev);
+            if (!pngPath) {
+              ctx.toast("Drop a .png file onto " + e.name + " to stage a replacement.");
+              return;
+            }
+            ctx.run(async () => {
+              const info = await ctx.invoke("studio_list_ztd_textures", args(e));
+              const textures = info?.textures || info?.entries || [];
+              if (!textures.length) {
+                ctx.toast(e.name + " has no replaceable textures.");
+                return;
+              }
+              const stem = basename(pngPath).replace(/\.png$/i, "").toLowerCase();
+              const matched =
+                textures.find((tx) => String(tx.name || "").toLowerCase() === stem) ||
+                textures[0];
+              await ctx.invoke("studio_stage_ztd_texture_replace", {
+                ...args(e),
+                textureName: matched.name,
+                textureIndex: matched.index ?? 0,
+                pngPath,
+              });
+              await ctx.refreshStaged();
+              ctx.toast(`Staged ${e.name} (${matched.name}) from ${basename(pngPath)}`);
+            });
+          };
+        }
         return row;
       };
       let rendered = 0;
@@ -637,6 +1254,51 @@ export function mount(ctx, options = {}) {
         }
         body.append(quick, el("h2", "", "Raw RPF9 Archives"));
       }
+      if (inArchive) {
+        body.append(batchBar);
+        tableDropLife = scope(el("div"));
+        attachTauriPngDrop(tableDropLife, {
+          onEnter: (p) => {
+            tbody.querySelectorAll(".drop-active").forEach((n) => n.classList.remove("drop-active"));
+            const pos = p?.position;
+            if (pos && typeof pos.x === "number" && typeof pos.y === "number") {
+              const hit = document.elementFromPoint(pos.x, pos.y)?.closest?.("tr.ztd-drop-row");
+              if (hit) hit.classList.add("drop-active");
+            }
+          },
+          onLeave: () => {
+            tbody.querySelectorAll(".drop-active").forEach((n) => n.classList.remove("drop-active"));
+          },
+          onDrop: (pngPath, pos) => {
+            if (!pos || typeof pos.x !== "number" || typeof pos.y !== "number") return;
+            const hit = document.elementFromPoint(pos.x, pos.y)?.closest?.("tr.ztd-drop-row");
+            if (!hit) return;
+            const idx = Number(hit.dataset.ztdEntry);
+            const targetEntry = renderedItems.find((it) => it.entryIndex === idx);
+            if (!targetEntry) return;
+            ctx.run(async () => {
+              const info = await ctx.invoke("studio_list_ztd_textures", args(targetEntry));
+              const textures = info?.textures || info?.entries || [];
+              if (!textures.length) {
+                ctx.toast(targetEntry.name + " has no replaceable textures.");
+                return;
+              }
+              const stem = basename(pngPath).replace(/\.png$/i, "").toLowerCase();
+              const matched =
+                textures.find((tx) => String(tx.name || "").toLowerCase() === stem) ||
+                textures[0];
+              await ctx.invoke("studio_stage_ztd_texture_replace", {
+                ...args(targetEntry),
+                textureName: matched.name,
+                textureIndex: matched.index ?? 0,
+                pngPath,
+              });
+              await ctx.refreshStaged();
+              ctx.toast(`Staged ${targetEntry.name} (${matched.name}) from ${basename(pngPath)}`);
+            });
+          },
+        });
+      }
       body.append(table, moreBar);
       if (!visible.length) {
         const empty = el("div", "empty");
@@ -715,6 +1377,8 @@ export function mount(ctx, options = {}) {
     ++seq;
     placementLife?.dispose();
     configLife?.dispose();
+    dictDropLife?.dispose();
+    tableDropLife?.dispose();
     clearTimeout(timer);
   });
   life.ready = options.entry ? documentView(options.entry, options.tab) : load();

@@ -2785,3 +2785,114 @@ kbd {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Track A1: Archive Override, VPatch & Hex Pager */
+.archive-batch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 22px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-chrome);
+}
+.archive-batch-count {
+  font-size: 12px;
+  min-width: 72px;
+}
+.archive-override-input {
+  flex: 1 1 220px;
+  min-width: 140px;
+  max-width: 380px;
+  font: 12px var(--font-mono);
+}
+.archive-table.has-select th:first-child,
+.archive-table.has-select td.col-select {
+  width: 38px;
+  text-align: center;
+  padding-left: 10px;
+  padding-right: 4px;
+}
+.archive-table.has-select th:nth-child(2) {
+  width: 42%;
+}
+.archive-table td.col-select input[type="checkbox"],
+.archive-table th.col-select input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.archive-table tbody tr.is-selected {
+  background: var(--accent-soft);
+}
+.hex-pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-chrome);
+  flex-shrink: 0;
+}
+.hex-pager[hidden] {
+  display: none;
+}
+.hex-page-info {
+  font-size: 11px;
+  margin-right: auto;
+}
+.hex-offset-input {
+  width: 108px;
+  min-width: 84px;
+  font: 11px var(--font-mono);
+}
+.hex-size-select {
+  min-width: 78px;
+  font-size: 11px;
+}
+.hex-kind-badge {
+  font-size: 10px;
+}
+.drop-target {
+  position: relative;
+}
+.drop-target.drop-active,
+.texture-entry.drop-active,
+.ztd-tex-row.drop-active,
+.archive-table tbody tr.ztd-drop-row.drop-active {
+  outline: 2px dashed var(--accent);
+  outline-offset: -2px;
+  background: var(--accent-soft);
+}
+.dropzone-overlay {
+  position: absolute;
+  inset: 12px;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  border: 2px dashed var(--accent);
+  border-radius: 10px;
+  background: rgba(17, 16, 28, 0.88);
+  color: var(--fg);
+  font-size: 14px;
+  font-weight: 600;
+  text-align: center;
+  pointer-events: none;
+}
+.dropzone-overlay[hidden] {
+  display: none;
+}
+.dropzone-hint {
+  margin: 10px 0 0;
+  font-size: 11px;
+}
+.ztd-tex-row.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}

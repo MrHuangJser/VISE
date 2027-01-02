@@ -1230,6 +1230,183 @@ try {
     "Pre-launch Diagnostics panel displays runner checks",
   );
   await evaluate('document.querySelector("#console-toggle").click()');
+  // Track A1 smoke assertions: VPatch diff, Override in Mod, Shift-select Batch Extract, Hex Pager, PNG Dropzone
+  await evaluate(`(async()=>{
+    const { demoInvoke, previewCalls } = await import('./preview.js');
+    window.__a1Calls = [];
+    window.__VISE_MOCK__ = async (cmd, args = {}) => {
+      window.__a1Calls.push({ cmd, args });
+      if (cmd === 'studio_stage_xml_vpatch') {
+        await demoInvoke('studio_stage_xml_edit', { archiveChain: args.archiveChain || ['levels.rpf'], entryIndex: args.entryIndex ?? 3, xmlText: args.xmlText || '' });
+        return {
+          stagedRel: 'patches/handling.vpatch.json',
+          opCount: 1,
+          staged: { id: 'a1-vpatch', kind: 'vpatch', title: 'handling.vpatch.json', target: 'levels:/handling.meta', source: 'vpatch diff (1 op)', sizeBytes: 240 },
+        };
+      }
+      if (cmd === 'studio_stage_rpf_entry_as_override') {
+        await demoInvoke('studio_stage_vfs_override', { targetRelPath: args.targetRelPath, filePath: args.entryPath || 'handling.meta', kind: 'override' });
+        return { id: 'a1-ovr', kind: 'override', title: (args.targetRelPath || '').split('/').pop(), target: args.targetRelPath, source: args.archivePath || '', sizeBytes: 84200 };
+      }
+      if (cmd === 'studio_batch_extract_rpf_entries') {
+        const count = (args.entryIndices || args.entryPaths || []).length;
+        return { extracted: count, failed: 0, errors: [], outDir: 'F:/Temp/extracted', canceled: false };
+      }
+      if (cmd === 'studio_read_rpf_entry_page') {
+        const off = Number(args.offset || 0);
+        const len = Math.min(Number(args.length || 4096), 65536);
+        const hexOff = off.toString(16).toUpperCase().padStart(8, '0');
+        return {
+          totalBytes: 84200,
+          offset: off,
+          length: Math.min(len, Math.max(0, 84200 - off)),
+          hexLines: [hexOff + '  3C 43 48 61 6E 64 6C 69  6E 67 44 61 74 61 3E 0A  |<CHandlingData>.|'],
+          utf8Preview: '<CHandlingData offset="' + hexOff + '" />',
+          isText: true,
+        };
+      }
+      return demoInvoke(cmd, args);
+    };
+    await demoInvoke('studio_clear_staged');
+    await window.__VISE_STUDIO__.refreshStaged();
+  })()`);
+  await show("archives");
+  await click("Open archive");
+  check(
+    await evaluate(
+      `!!document.querySelector('.archive-batch-bar') && document.querySelectorAll('.archive-table tbody tr .col-select input[type="checkbox"]').length===7 && [...document.querySelectorAll('#stage button')].find(b=>b.textContent==='Batch Extract Selected').disabled`,
+    ),
+    "Archive batch bar and row selection checkboxes render cleanly",
+  );
+  await evaluate(
+    `document.querySelectorAll('.archive-table tbody tr .col-select input[type="checkbox"]')[1].click()`,
+  );
+  check(
+    await evaluate(
+      `document.querySelector('.archive-batch-count').textContent==='1 selected' && document.querySelector('.archive-override-input').value==='stream/comet.zft'`,
+    ),
+    "Selecting a row pre-fills suggested VFS override path",
+  );
+  await evaluate(
+    `document.querySelectorAll('.archive-table tbody tr .col-select input[type="checkbox"]')[3].dispatchEvent(new MouseEvent('click',{bubbles:true,shiftKey:true}))`,
+  );
+  check(
+    await evaluate(
+      `document.querySelector('.archive-batch-count').textContent==='3 selected'`,
+    ),
+    "Shift-select checks contiguous row range",
+  );
+  await click("Batch Extract Selected");
+  check(
+    await evaluate(
+      `window.__a1Calls.some(c=>c.cmd==='studio_batch_extract_rpf_entries'&&c.args.entryIndices?.length===3) && document.querySelector('#toast').textContent.includes('Extracted 3 files')`,
+    ),
+    "Batch Extract Selected invokes backend with all checked entries",
+  );
+  await click("Clear Selection");
+  await evaluate(
+    `document.querySelectorAll('.archive-table tbody tr .col-select input[type="checkbox"]')[3].click()`,
+  );
+  await click("Override in Mod");
+  check(
+    await evaluate(
+      `window.__a1Calls.some(c=>c.cmd==='studio_stage_rpf_entry_as_override'&&c.args.targetRelPath==='overrides/handling.meta')`,
+    ),
+    "One-click Override in Mod stages entry to validated VFS override path",
+  );
+  await bounds("Archive batch & override");
+  // Drop PNG directly onto .ztd archive row
+  await evaluate(`(()=>{
+    const row = document.querySelector('.archive-table tbody tr.ztd-drop-row');
+    const dt = new DataTransfer();
+    dt.setData('text/plain', 'C:/Mods/vehicle_badge.png');
+    row.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+  })()`);
+  await until(
+    `window.__a1Calls.some(c=>c.cmd==='studio_stage_ztd_texture_replace'&&c.args.textureName==='vehicle_badge'&&c.args.pngPath==='C:/Mods/vehicle_badge.png')`,
+  );
+  check(true, "Dropping PNG onto .ztd archive row stages texture dictionary replacement");
+  // Open handling.meta -> VPatch diff + Hex pager
+  await evaluate(
+    `[...document.querySelectorAll('.archive-table tbody tr')].find(r=>r.textContent.includes('handling.meta')).click()`,
+  );
+  await until('!!document.querySelector(".xml-editor")');
+  await click("XML / Meta");
+  await evaluate(
+    `(()=>{const e=document.querySelector('.xml-editor');e.value=e.value.replace('1450.0','1625.0');e.dispatchEvent(new Event('input'));})()`,
+  );
+  await click("Stage .vpatch.json Diff");
+  await until(
+    `document.querySelector('.archive-content > .inline-feedback').textContent.includes('patches/handling.vpatch.json')`,
+  );
+  check(
+    await evaluate(
+      `window.__a1Calls.some(c=>c.cmd==='studio_stage_xml_vpatch'&&c.args.xmlText.includes('1625.0')) && document.querySelector('.archive-content > .inline-feedback').textContent.includes('patches/handling.vpatch.json') && document.querySelector('.archive-content > .inline-feedback').textContent.includes('1 diff op')`,
+    ),
+    "Stage .vpatch.json Diff invokes backend and reports diff op count",
+  );
+  await click("Hex");
+  await until(
+    `!document.querySelector('.hex-pager').hidden && document.querySelector('.hex-view').textContent.includes('00000000')`,
+  );
+  await evaluate(
+    `[...document.querySelectorAll('.hex-pager button')].find(b=>b.textContent==='Next').click()`,
+  );
+  await until(`document.querySelector('.hex-view').textContent.includes('00001000')`);
+  await change('.hex-offset-input', '0x2000');
+  await evaluate(
+    `[...document.querySelectorAll('.hex-pager button')].find(b=>b.textContent==='Go').click()`,
+  );
+  await until(`document.querySelector('.hex-view').textContent.includes('00002000')`);
+  await evaluate(
+    `document.querySelector('[aria-label="Toggle Hex or UTF-8 mode"]').click()`,
+  );
+  check(
+    await evaluate(
+      `document.querySelector('.hex-view').dataset.mode==='utf8' && document.querySelector('.hex-view').textContent.includes('<CHandlingData offset="00002000"')`,
+    ),
+    "Paginated Hex inspector supports Next, Go-to-Offset, and UTF-8 toggle",
+  );
+  await bounds("Hex pager");
+  await click("Back to archive");
+  // Open .ztd dictionary -> drop PNG onto texture row + Open in Texture Studio handoff
+  await evaluate(
+    `document.querySelector('.archive-table tbody tr.ztd-drop-row').click()`,
+  );
+  await until('document.querySelectorAll(".ztd-tex-row").length===2');
+  await evaluate(`(()=>{
+    const row = document.querySelectorAll('.ztd-tex-row')[1];
+    const dt = new DataTransfer();
+    dt.setData('text/plain', 'C:/Mods/vehicle_normal.png');
+    row.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+  })()`);
+  await until(
+    `window.__a1Calls.some(c=>c.cmd==='studio_stage_ztd_texture_replace'&&c.args.textureName==='vehicle_normal'&&c.args.pngPath==='C:/Mods/vehicle_normal.png')`,
+  );
+  check(true, "Dropping PNG onto .ztd texture row stages targeted texture replace");
+  await click("Open in Texture Studio");
+  await until(`window.__VISE_STUDIO__.state.view==='textures' && document.querySelector('.texture-rail-head .eyebrow')?.textContent==='Texture Dictionary' && document.querySelector('#inspector')?.textContent.includes('vehicle_badges.ztd')`);
+  check(true, "Open in Texture Studio hands off .ztd dictionary cleanly");
+  // Texture workspace (.ttpf pool) PNG dropzone -> studio_stage_texture_replace
+  await show("textures");
+  await until(`!!document.querySelector('.image-surface .dropzone-overlay')`);
+  await evaluate(`(()=>{
+    const surf = document.querySelector('.image-surface');
+    const dt = new DataTransfer();
+    dt.setData('text/plain', 'C:/Mods/custom_ui.png');
+    surf.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+  })()`);
+  await until(
+    `window.__a1Calls.some(c=>c.cmd==='studio_stage_texture_replace'&&c.args.pngPath==='C:/Mods/custom_ui.png'&&/^0x[0-9a-f]{16}$/i.test(c.args.keyHex||''))`,
+  );
+  check(true, "Dropping PNG onto Texture Studio workspace stages stock-key .dgtex replacement");
+  await evaluate(`(async()=>{
+    const { demoInvoke } = await import('./preview.js');
+    window.__VISE_MOCK__ = null;
+    delete window.__a1Calls;
+    await demoInvoke('studio_clear_staged');
+    await window.__VISE_STUDIO__.refreshStaged();
+  })()`);
   check(
     await evaluate(
       `(async()=>{const {fixtureMesh}=await import('./preview.js');const {decodeMesh}=await import('./model_view.js');const {Reader,decodeImage}=await import('./binary.js');const data=new Uint8Array(fixtureMesh());const r=new Reader(data);r.take(16);r.str();r.str();const n=r.u32();r.take(n*12);const split=r.offset,attributes=new Uint8Array(n*(12+8+8+16)),packed=new Uint8Array(data.length+attributes.length);packed.set(data.subarray(0,split));packed.set(attributes,split);packed.set(data.subarray(split),split+attributes.length);new DataView(packed.buffer).setUint32(8,7,true);const m=decodeMesh(packed);let rejected=0;for(const bad of [data.subarray(0,20),new Uint8Array([...data,0])])try{decodeMesh(bad);}catch{rejected++;}return m.count===6&&m.joints.length===24&&m.weights.length===24&&rejected===2;})()`,
