@@ -8,6 +8,7 @@ import { mount as models } from "./models_view.js";
 import { mount as textures } from "./textures_view.js";
 import { mount as archives } from "./archives_view.js";
 import { mount as staged } from "./staged_view.js";
+import { mount as scripts } from "./luau_editor_view.js";
 const $ = (s) => document.querySelector(s);
 const state = {
   view: "home",
@@ -227,24 +228,25 @@ async function show(view = "home", options = {}) {
     updateCounts: () => nav(),
   };
   const life = (
-    { home, vehicles, models, animations, textures, archives, addons, staged }[view] ||
+    { home, vehicles, models, animations, textures, archives, addons, staged, scripts }[view] ||
     home
   )(ctx, options);
   current = life;
   window.__VISE_STUDIO__.current = life;
   await life.ready;
-  if (id === navigation && !state.booting)
+  if (id === navigation && !state.booting) {
+    const viewLabel =
+      view === "vehicles"
+        ? "Vehicles"
+        : view === "scripts"
+          ? "Luau Editor"
+          : destinations.find((d) => d[0] === state.view)?.[1] || state.view;
     log(
       preview
-        ? "Browser preview \u00b7 Synthetic assets \u00b7 " +
-            (view === "vehicles"
-              ? "Vehicles"
-              : destinations.find((d) => d[0] === state.view)?.[1])
-        : "Ready \u00b7 " +
-            (view === "vehicles"
-              ? "Vehicles"
-              : destinations.find((d) => d[0] === state.view)?.[1]),
+        ? "Browser preview \u00b7 Synthetic assets \u00b7 " + viewLabel
+        : "Ready \u00b7 " + viewLabel,
     );
+  }
 }
 function palette(open) {
   $("#palette").hidden = !open;
@@ -257,6 +259,7 @@ function palette(open) {
 const commands = [
   ...destinations.map(([id, name]) => [name, () => show(id)]),
   ["Vehicles", () => show("vehicles")],
+  ["Luau Script Editor", () => show("scripts")],
   ["Open Local Model", pickModel],
   ["Select Game Folder", pickFolder],
   ["Select Runner Folder", () => selectRunner(null)],
@@ -365,11 +368,14 @@ function setRunner(next) {
     homeStatus.textContent = homeStatus.textContent.replace(/Runner: .*$/, () =>
       "Runner: " + (next?.label || "None selected"));
   }
-  const target = $(".runner-target");
-  if (target) {
-    target.textContent = "Target VISE Runner: " + (next?.label || "Choose a runner in the top bar");
-    $('.mod-form input')?.dispatchEvent(new Event("input"));
-    $(".installed-mods")?.replaceChildren();
+  if (typeof current?.onRunnerChanged === "function") {
+    current.onRunnerChanged(next);
+  } else {
+    const target = $(".runner-target");
+    if (target) {
+      target.textContent = "Target VISE Runner: " + (next?.label || "Choose a runner in the top bar");
+      $(".mod-form input")?.dispatchEvent(new Event("input"));
+    }
   }
   ping();
   if (!$("#console").hidden) openPanel(panel === "reload" ? "studio" : panel);
@@ -463,8 +469,16 @@ async function loadViseLog(silent = false) {
         frag.append(row);
       }
     }
+    const prevScrollTop = list.scrollTop;
+    const nearBottom =
+      list.childElementCount === 0 ||
+      list.scrollHeight - list.scrollTop - list.clientHeight <= 40;
     list.replaceChildren(frag);
-    list.scrollTop = list.scrollHeight;
+    if (!silent || nearBottom) {
+      list.scrollTop = list.scrollHeight;
+    } else {
+      list.scrollTop = prevScrollTop;
+    }
   } catch (error) {
     if (id === request) {
       stats.textContent = "Unavailable";

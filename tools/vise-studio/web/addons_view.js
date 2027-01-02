@@ -588,15 +588,136 @@ function overridesTab(form, { life, ctx, update }) {
   });
 }
 
+const QUICK_PRESETS = [
+  {
+    kind: "luau_script",
+    title: "Luau Script",
+    blurb: "Hot-reloadable scripts/main.luau using vise.state + settings.json",
+    hasScript: true,
+  },
+  {
+    kind: "texture_pack",
+    title: "Texture Pack",
+    blurb: "DirectStorage textures/ layout + .dgtex authoring README guide",
+    hasScript: false,
+  },
+  {
+    kind: "audio_engine",
+    title: "Audio Engine",
+    blurb: "audio/ + engine_aliases.json + scripts/main.luau (vise.audio.engine_bind)",
+    hasScript: true,
+  },
+  {
+    kind: "gameplay_service",
+    title: "Gameplay Service",
+    blurb: "Cross-mod vise.services provider + hot-reload state + settings.json",
+    hasScript: true,
+  },
+];
+
+function buildPresetStrip(ctx, life) {
+  const strip = el("section", "preset-strip");
+  const head = el("div", "head-line");
+  head.append(
+    el("div", "eyebrow", "QUICK-START MOD TEMPLATES · VISE 1.4.0"),
+    el("span", "muted", "One-click scaffold staged into your active mod package"),
+  );
+
+  const inputs = el("div", "preset-inputs");
+  const modIdInput = el("input");
+  modIdInput.value = localStorage.getItem("vise.modName") || "my-vise-mod";
+  modIdInput.placeholder = "my-vise-mod";
+  modIdInput.setAttribute("aria-label", "Preset Mod ID");
+
+  const displayNameInput = el("input");
+  displayNameInput.value = localStorage.getItem("vise.modDisplayName") || "";
+  displayNameInput.placeholder = "My VISE Mod";
+  displayNameInput.setAttribute("aria-label", "Preset Display Name");
+
+  const wrap = (caption, ctrl) => {
+    const lbl = el("label", "", caption);
+    lbl.append(ctrl);
+    return lbl;
+  };
+  inputs.append(wrap("Mod ID", modIdInput), wrap("Display Name", displayNameInput));
+
+  const grid = el("div", "preset-grid");
+  const feedback = el("div", "preset-feedback");
+  let scaffolding = false;
+
+  for (const preset of QUICK_PRESETS) {
+    const card = button("", () => scaffold(preset), "preset-card");
+    card.append(el("strong", "", preset.title), el("small", "", preset.blurb));
+    grid.append(card);
+  }
+
+  async function scaffold(preset) {
+    if (scaffolding) return;
+    const modId = modIdInput.value.trim() || "my-vise-mod";
+    const displayName = displayNameInput.value.trim() || modId;
+    scaffolding = true;
+    feedback.replaceChildren(el("span", "muted", `Scaffolding ${preset.title}...`));
+    try {
+      let res;
+      if (ctx.preview && !window.__VISE_MOCK__) {
+        res = {
+          presetKind: preset.kind,
+          modId,
+          displayName,
+          summary: `Scaffolded '${displayName}' (${preset.kind}) in preview.`,
+          staged: [],
+        };
+      } else {
+        res = await ctx.invoke("studio_scaffold_mod_preset", {
+          presetKind: preset.kind,
+          modId,
+          displayName,
+        });
+      }
+      localStorage.setItem("vise.modName", res.modId || modId);
+      localStorage.setItem("vise.modDisplayName", res.displayName || displayName);
+      await ctx.refreshStaged();
+      if (!life.alive) return;
+      feedback.replaceChildren(
+        el("span", "is-ok", res.summary || `Scaffolded ${preset.title}.`),
+      );
+      if (preset.hasScript) {
+        feedback.append(
+          button(
+            "Open in Luau Editor",
+            () => ctx.show("scripts", { relPath: "scripts/main.luau" }),
+            "accent",
+          ),
+        );
+      }
+      feedback.append(button("Open Staged Mod", () => ctx.show("staged")));
+      ctx.toast(res.summary || `Scaffolded ${preset.title}`);
+    } catch (e) {
+      if (life.alive) {
+        feedback.replaceChildren(el("span", "is-error", String(e.message || e)));
+      }
+    } finally {
+      scaffolding = false;
+    }
+  }
+
+  strip.append(head, inputs, grid, feedback);
+  return strip;
+}
+
 export function mount(stage, ctx, options = {}) {
   const root = viewRoot("addons");
   const life = scope(root);
   const top = el("div", "toolbar");
   if (options.back) top.append(button("Back to textures", options.back));
-  top.append(button("Open staging", () => ctx.show("staged")));
+  top.append(
+    button("Open staging", () => ctx.show("staged")),
+    button("Edit Luau Scripts", () => ctx.show("scripts")),
+  );
+  const presets = buildPresetStrip(ctx, life);
   const tabBar = el("div", "tabs filter-pills");
   const panel = el("section", "panel workbench-panel pane-scroll");
-  root.append(el("h2", "", "VISE Add-on Wizards"), top, tabBar, panel);
+  root.append(el("h2", "", "VISE Add-on Wizards"), top, presets, tabBar, panel);
   stage.append(root);
   let generation = 0;
   let timer;

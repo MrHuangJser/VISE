@@ -21,6 +21,46 @@
       #repl[hidden] { display: none }
       #repl textarea { flex: 1; background: var(--bg-input); color: var(--fg); font: inherit }
       .console-head [aria-pressed="true"] { color: var(--accent) }
+      .conflict-card { margin: 14px 0 18px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg-panel); display: flex; flex-direction: column; gap: 10px }
+      .conflict-list { display: flex; flex-direction: column; gap: 6px }
+      .conflict-row { padding: 8px 10px; border-radius: 5px; border-left: 3px solid var(--warn); background: rgba(255,255,255,0.03); display: flex; flex-direction: column; gap: 4px; font-size: 12px }
+      .conflict-row.is-conflict { border-left-color: var(--err) }
+      .conflict-row-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap }
+      .conflict-badge { font: 600 10px var(--font-mono); padding: 1px 6px; border-radius: 3px; border: 1px solid var(--line-strong); text-transform: uppercase }
+      .conflict-row.is-conflict .conflict-badge { border-color: var(--err); color: var(--err) }
+      .conflict-row.is-warning .conflict-badge { border-color: var(--warn); color: var(--warn) }
+      .preset-strip { border: 1px solid var(--line); border-radius: 8px; background: var(--bg-panel); padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; max-width: 980px }
+      .preset-inputs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px }
+      .preset-inputs label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--fg-3) }
+      .preset-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px }
+      .preset-card { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 10px 12px; text-align: left; white-space: normal; border-radius: 6px }
+      .preset-card small { color: var(--fg-3); font-size: 11px; line-height: 1.35 }
+      .preset-feedback { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px }
+      .luau-view { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0 }
+      .luau-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--bg-chrome) }
+      .luau-title-group, .luau-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0 }
+      .luau-snippets { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 14px; border-bottom: 1px solid var(--line); background: var(--bg-panel) }
+      .luau-chip { font: 11px var(--font-mono); padding: 2px 8px; min-height: 22px }
+      .luau-workspace { display: grid; grid-template-columns: 236px minmax(0, 1fr); flex: 1; min-height: 0; min-width: 0 }
+      .luau-sidebar { display: flex; flex-direction: column; gap: 10px; padding: 12px; border-right: 1px solid var(--line); background: var(--bg-chrome); min-height: 0; min-width: 0 }
+      .luau-files { display: flex; flex-direction: column; gap: 4px }
+      .luau-file-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; text-align: left; padding: 5px 8px; overflow: hidden }
+      .luau-file-row > span { overflow: hidden; text-overflow: ellipsis }
+      .luau-new-form { display: flex; gap: 6px }
+      .luau-new-form input { flex: 1; min-width: 0 }
+      .luau-file-actions { display: flex; gap: 6px; flex-wrap: wrap }
+      .luau-file-actions button { font-size: 11px; padding: 3px 7px }
+      .luau-hash-box { margin-top: auto; padding-top: 10px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px }
+      .luau-hash-box input { width: 100% }
+      .luau-main { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0 }
+      .luau-editor-wrap { display: flex; flex: 1; min-height: 0; min-width: 0; background: var(--bg-code) }
+      .luau-gutter { margin: 0; padding: 10px 8px 10px 10px; min-width: 42px; text-align: right; color: var(--fg-3); background: var(--bg-chrome); border-right: 1px solid var(--line); overflow: hidden; user-select: none; font: 12px/1.6 var(--font-mono) }
+      .luau-textarea { flex: 1; min-width: 0; min-height: 0; border: 0; resize: none; padding: 10px 12px; background: var(--bg-code); color: var(--fg); font: 12px/1.6 var(--font-mono); tab-size: 4; outline: none }
+      .luau-diag-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 5px 12px; border-top: 1px solid var(--line); background: var(--bg-chrome); font-size: 11px }
+      .luau-diag-list { max-height: 128px; padding: 6px 12px; border-top: 1px solid var(--line); background: var(--bg-panel); display: flex; flex-direction: column; gap: 4px }
+      .luau-diag-item { text-align: left; white-space: normal; font: 11px/1.4 var(--font-mono); padding: 4px 8px; min-height: 22px }
+      .luau-diag-empty { font-size: 11px; padding: 2px 0 }
+      .luau-empty-tree { font-size: 11px; line-height: 1.5; padding: 6px 2px }
     </style>
   </head>
   <body>

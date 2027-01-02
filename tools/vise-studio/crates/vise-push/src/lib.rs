@@ -9,7 +9,10 @@ mod install;
 mod runners;
 mod watch;
 
-pub use conflicts::check_conflicts;
+pub use conflicts::{
+    analyze_package_conflicts, check_conflicts, normalize_package_path, normalize_virtual_target,
+    PackageConflictEntry, StagedConflictReport,
+};
 pub use devbridge::{
     dev_bridge_settings_from_ini, eval_luau, health, perf, reload, screenshot_png, DevBridgeSettings,
 };

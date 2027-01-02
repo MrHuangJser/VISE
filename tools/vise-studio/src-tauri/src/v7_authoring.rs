@@ -36,6 +36,10 @@ pub const MAX_MODSHOP_PARTS: usize = 64;
 pub const MAX_MODSHOP_TABS: usize = 32;
 pub const MAX_MODSHOP_MODELS_PER_PART: usize = 32;
 pub const MAX_MODSHOP_PRICE: i64 = 100_000_000;
+pub const MAX_LUAU_SCRIPT_BYTES: usize = 256 * 1024;
+pub const MAX_EDITOR_FILE_BYTES: usize = 1024 * 1024;
+pub const MAX_TEXTURES_SIDECAR_BYTES: usize = 256 * 1024;
+pub const MAX_TEXTURES_SIDECAR_KEYS: usize = 4096;
 
 pub const GTA_LANGUAGES: &[&str] = &[
     "american",
@@ -164,6 +168,51 @@ pub struct PackageValidationReportDto {
     pub errors: Vec<PackageFindingDto>,
     pub warnings: Vec<PackageFindingDto>,
     pub manifest_json: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LuauLintFindingDto {
+    pub line: usize,
+    pub severity: String,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedScriptEntryDto {
+    pub rel_path: String,
+    pub name: String,
+    pub kind: String,
+    pub size_bytes: u64,
+    pub line_count: usize,
+    pub error_count: usize,
+    pub warning_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedScriptContentDto {
+    pub rel_path: String,
+    pub name: String,
+    pub kind: String,
+    pub content: String,
+    pub size_bytes: u64,
+    pub line_count: usize,
+    pub balanced: bool,
+    pub diagnostics: Vec<LuauLintFindingDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScaffoldPresetResultDto {
+    pub preset_kind: String,
+    pub mod_id: String,
+    pub display_name: String,
+    pub manifest_json: String,
+    pub staged: Vec<StagedChangeDto>,
+    pub summary: String,
 }
 
 fn is_windows_device_name(lower: &str) -> bool {
@@ -1058,20 +1107,293 @@ fn finding(severity: &str, category: &str, path: Option<&str>, message: impl Int
     }
 }
 
+fn validate_textures_sidecar_text(rel: &str, bytes: &[u8], file_size: u64, errors: &mut Vec<PackageFindingDto>, warnings: &mut Vec<PackageFindingDto>) {
+    if file_size > MAX_TEXTURES_SIDECAR_BYTES as u64 {
+        errors.push(finding(
+            "error",
+            "vfs",
+            Some(rel),
+            format!(".textures sidecar is {file_size} bytes (exceeds 256 KiB runtime cap)."),
+        ));
+        return;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        errors.push(finding("error", "vfs", Some(rel), ".textures sidecar is not valid UTF-8."));
+        return;
+    };
+    let mut seen = HashSet::new();
+    let mut repeats = 0usize;
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let mut line = raw_line;
+        if line_no == 1 {
+            line = line.strip_prefix('\u{FEFF}').unwrap_or(line);
+        }
+        if let Some((before, _)) = line.split_once('#') {
+            line = before;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let hex = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
+        if hex.is_empty() || hex.len() > 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            errors.push(finding(
+                "error",
+                "vfs",
+                Some(rel),
+                format!("Line {line_no}: '{trimmed}' is not a valid 64-bit hex texture key."),
+            ));
+            return;
+        }
+        let val = u64::from_str_radix(hex, 16).unwrap_or(0);
+        if val == 0 {
+            errors.push(finding(
+                "error",
+                "vfs",
+                Some(rel),
+                format!("Line {line_no}: texture key 0x0 is reserved and rejected by vise-vfs."),
+            ));
+            return;
+        }
+        if !seen.insert(val) {
+            repeats += 1;
+            continue;
+        }
+        if seen.len() > MAX_TEXTURES_SIDECAR_KEYS {
+            errors.push(finding(
+                "error",
+                "vfs",
+                Some(rel),
+                format!(".textures sidecar exceeds {MAX_TEXTURES_SIDECAR_KEYS} unique keys."),
+            ));
+            return;
+        }
+    }
+    if seen.is_empty() {
+        errors.push(finding(
+            "error",
+            "vfs",
+            Some(rel),
+            ".textures sidecar contains 0 texture keys (empty sidecars are rejected by vise-vfs).",
+        ));
+    } else if repeats > 0 {
+        warnings.push(finding(
+            "warning",
+            "vfs",
+            Some(rel),
+            format!(".textures sidecar lists {repeats} duplicate key(s); duplicates are ignored at load."),
+        ));
+    }
+}
+
+fn validate_vpatch_json_text(rel: &str, bytes: &[u8], errors: &mut Vec<PackageFindingDto>, warnings: &mut Vec<PackageFindingDto>) {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        errors.push(finding("error", "vpatch", Some(rel), ".vpatch.json file is not valid UTF-8."));
+        return;
+    };
+    let parsed = match serde_json::from_str::<Value>(text) {
+        Ok(v) => v,
+        Err(err) => {
+            errors.push(finding("error", "vpatch", Some(rel), format!("Malformed .vpatch.json: {err}")));
+            return;
+        }
+    };
+    let Some(root) = parsed.as_object() else {
+        errors.push(finding("error", "vpatch", Some(rel), ".vpatch.json root must be a JSON object."));
+        return;
+    };
+    if root.get("schema").and_then(Value::as_str) != Some("vise.xml_patch.v1") {
+        errors.push(finding(
+            "error",
+            "vpatch",
+            Some(rel),
+            ".vpatch.json 'schema' must be \"vise.xml_patch.v1\".",
+        ));
+    }
+    match root.get("id").and_then(Value::as_str) {
+        Some(id) => {
+            if let Err(err) = valid_package_id(id) {
+                errors.push(finding("error", "vpatch", Some(rel), format!("Invalid patch id '{id}': {err}")));
+            }
+        }
+        None => errors.push(finding("error", "vpatch", Some(rel), ".vpatch.json missing required string 'id'.")),
+    }
+    match root.get("target").and_then(Value::as_str) {
+        Some(target) if !target.trim().is_empty() => {
+            let t = target.trim();
+            if vise_push::normalize_virtual_target(t).is_none() {
+                errors.push(finding(
+                    "error",
+                    "vpatch",
+                    Some(rel),
+                    format!("Invalid patch target '{t}' (contains traversal or illegal characters)."),
+                ));
+            } else {
+                if !t.contains(":/") && !t.contains(":\\") {
+                    warnings.push(finding(
+                        "warning",
+                        "vpatch",
+                        Some(rel),
+                        format!("Patch target '{t}' omits a RAGE virtual mount prefix (e.g. common:/data/...)."),
+                    ));
+                }
+                if t.len() > 250 {
+                    warnings.push(finding(
+                        "warning",
+                        "vpatch",
+                        Some(rel),
+                        format!("Patch target path is {} bytes (vise-vfs caps local cache paths at 250 bytes).", t.len()),
+                    ));
+                }
+            }
+        }
+        _ => errors.push(finding("error", "vpatch", Some(rel), ".vpatch.json missing required string 'target'.")),
+    }
+    if let Some(p) = root.get("priority") {
+        if p.as_i64().is_none() {
+            errors.push(finding("error", "vpatch", Some(rel), ".vpatch.json 'priority' must be an integer."));
+        }
+    }
+    if let Some(en) = root.get("enabled") {
+        if !en.is_boolean() {
+            errors.push(finding("error", "vpatch", Some(rel), ".vpatch.json 'enabled' must be a boolean."));
+        }
+    }
+    match root.get("ops").and_then(Value::as_array) {
+        None => errors.push(finding("error", "vpatch", Some(rel), ".vpatch.json missing required 'ops' array.")),
+        Some(ops) => {
+            for (i, op_val) in ops.iter().enumerate() {
+                let Some(obj) = op_val.as_object() else {
+                    errors.push(finding("error", "vpatch", Some(rel), format!("ops[{i}] must be a JSON object.")));
+                    continue;
+                };
+                let kind = obj.get("op").and_then(Value::as_str).unwrap_or("");
+                let valid_op = matches!(
+                    kind,
+                    "set_attr"
+                        | "add_attr"
+                        | "scale_attr"
+                        | "set_text"
+                        | "bitset_set"
+                        | "bitset_clear"
+                        | "append_child"
+                        | "remove_node"
+                        | "upsert_item"
+                );
+                if !valid_op {
+                    errors.push(finding(
+                        "error",
+                        "vpatch",
+                        Some(rel),
+                        format!("ops[{i}] has unsupported op '{kind}'."),
+                    ));
+                }
+                match obj.get("xpath").and_then(Value::as_str) {
+                    Some(xp) if xp.starts_with('/') && xp.len() > 1 => {
+                        if xp.contains("//") || xp.contains('*') || xp.contains('|') {
+                            errors.push(finding(
+                                "error",
+                                "vpatch",
+                                Some(rel),
+                                format!("ops[{i}].xpath '{xp}' uses unsupported XPath syntax ('//', '*', or '|')."),
+                            ));
+                        }
+                    }
+                    _ => errors.push(finding(
+                        "error",
+                        "vpatch",
+                        Some(rel),
+                        format!("ops[{i}].xpath must be an absolute path starting with '/'."),
+                    )),
+                }
+                match kind {
+                    "set_attr" | "add_attr" => {
+                        if obj.get("attr").and_then(Value::as_str).is_none_or(|s| s.is_empty()) {
+                            errors.push(finding("error", "vpatch", Some(rel), format!("ops[{i}] ({kind}) requires string 'attr'.")));
+                        }
+                        if obj.get("value").and_then(Value::as_str).is_none() {
+                            errors.push(finding("error", "vpatch", Some(rel), format!("ops[{i}] ({kind}) requires string 'value'.")));
+                        }
+                    }
+                    "scale_attr" => {
+                        if obj.get("attr").and_then(Value::as_str).is_none_or(|s| s.is_empty()) {
+                            errors.push(finding("error", "vpatch", Some(rel), format!("ops[{i}] (scale_attr) requires string 'attr'.")));
+                        }
+                        if !obj.get("factor").and_then(Value::as_f64).is_some_and(f64::is_finite) {
+                            errors.push(finding("error", "vpatch", Some(rel), format!("ops[{i}] (scale_attr) requires finite number 'factor'.")));
+                        }
+                    }
+                    "set_text" => {
+                        if obj.get("value").and_then(Value::as_str).is_none() {
+                            errors.push(finding("error", "vpatch", Some(rel), format!("ops[{i}] (set_text) requires string 'value'.")));
+                        }
+                    }
+                    "bitset_set" | "bitset_clear" => {
+                        if obj.get("attr").and_then(Value::as_str).is_none_or(|s| s.is_empty()) {
+                            errors.push(finding("error", "vpatch", Some(rel), format!("ops[{i}] ({kind}) requires string 'attr'.")));
+                        }
+                        if !obj.get("bit").and_then(Value::as_i64).is_some_and(|b| (0..=63).contains(&b)) {
+                            errors.push(finding("error", "vpatch", Some(rel), format!("ops[{i}] ({kind}) requires integer 'bit' in 0..=63.")));
+                        }
+                    }
+                    "append_child" => {
+                        if !obj
+                            .get("xml")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.contains('<') && s.contains('>'))
+                        {
+                            errors.push(finding("error", "vpatch", Some(rel), format!("ops[{i}] (append_child) requires XML element string 'xml'.")));
+                        }
+                    }
+                    "upsert_item" => {
+                        if obj.get("key_attr").and_then(Value::as_str).is_none_or(|s| s.is_empty())
+                            || obj.get("key").and_then(Value::as_str).is_none()
+                        {
+                            errors.push(finding("error", "vpatch", Some(rel), format!("ops[{i}] (upsert_item) requires string 'key_attr' and 'key'.")));
+                        }
+                        match obj.get("attrs").and_then(Value::as_object) {
+                            Some(attrs) if attrs.values().all(Value::is_string) => {}
+                            _ => errors.push(finding("error", "vpatch", Some(rel), format!("ops[{i}] (upsert_item) requires object 'attrs' of string values."))),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 pub fn validate_package_map(
     package_id: &str,
     files: &BTreeMap<String, Vec<u8>>,
     runner_root: Option<&Path>,
 ) -> PackageValidationReportDto {
+    validate_package_map_with_sizes(package_id, files, None, runner_root)
+}
+
+pub fn validate_package_map_with_sizes(
+    package_id: &str,
+    files: &BTreeMap<String, Vec<u8>>,
+    actual_sizes: Option<&BTreeMap<String, u64>>,
+    runner_root: Option<&Path>,
+) -> PackageValidationReportDto {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
+    let mut manifest_load_order: i64 = 0;
 
     if let Err(err) = valid_package_id(package_id) {
         errors.push(finding("error", "manifest", Some("vise.mod.json"), format!("Invalid package id '{package_id}': {err}")));
     }
 
     let manifest_bytes_vec = files.get("vise.mod.json");
-    let manifest_bytes = manifest_bytes_vec.map(Vec::len).unwrap_or(0);
+    let manifest_bytes = actual_sizes
+        .and_then(|s| s.get("vise.mod.json"))
+        .map(|&n| n as usize)
+        .unwrap_or_else(|| manifest_bytes_vec.map(Vec::len).unwrap_or(0));
     let manifest_json = manifest_bytes_vec
         .and_then(|b| std::str::from_utf8(b).ok())
         .map(str::to_string)
@@ -1110,8 +1432,9 @@ pub fn validate_package_map(
             }
         }
         if let Some(lo) = val.get("load_order") {
-            if !lo.as_i64().is_some_and(|n| (-1_000_000..=1_000_000).contains(&n)) {
-                errors.push(finding("error", "manifest", Some("vise.mod.json"), "'load_order' must be an integer in -1000000..=1000000."));
+            match lo.as_i64() {
+                Some(n) if (-1_000_000..=1_000_000).contains(&n) => manifest_load_order = n,
+                _ => errors.push(finding("error", "manifest", Some("vise.mod.json"), "'load_order' must be an integer in -1000000..=1000000.")),
             }
         }
         if let Some(ms) = val.get("modshop").and_then(Value::as_array) {
@@ -1143,6 +1466,10 @@ pub fn validate_package_map(
 
     for (rel, bytes) in files {
         let low = rel.to_ascii_lowercase();
+        let file_size = actual_sizes
+            .and_then(|s| s.get(rel))
+            .copied()
+            .unwrap_or(bytes.len() as u64);
         if rel.len() > 512 {
             errors.push(finding("error", "path", Some(rel), "Relative path exceeds 512-byte manifest limit."));
         }
@@ -1151,10 +1478,10 @@ pub fn validate_package_map(
         }
         if is_asset_tier_path(rel) {
             asset_files += 1;
-            asset_bytes = asset_bytes.saturating_add(bytes.len() as u64);
+            asset_bytes = asset_bytes.saturating_add(file_size);
         } else {
             core_files += 1;
-            core_bytes = core_bytes.saturating_add(bytes.len() as u64);
+            core_bytes = core_bytes.saturating_add(file_size);
         }
         if low.starts_with("stream/")
             && (low.ends_with(".zdr") || low.ends_with(".zft") || low.ends_with(".zdd"))
@@ -1163,6 +1490,29 @@ pub fn validate_package_map(
         }
         if low.starts_with("scripts/") && low.ends_with(".luau") {
             script_count += 1;
+            if file_size > MAX_LUAU_SCRIPT_BYTES as u64 {
+                errors.push(finding(
+                    "error",
+                    "luau",
+                    Some(rel),
+                    format!("Luau script is {file_size} bytes (exceeds VISE 256 KiB per-script limit)."),
+                ));
+            }
+        }
+        if low.ends_with(".textures") {
+            validate_textures_sidecar_text(rel, bytes, file_size, &mut errors, &mut warnings);
+        }
+        if low.ends_with(".vpatch.json") {
+            if low.starts_with("stream/") {
+                errors.push(finding(
+                    "error",
+                    "vpatch",
+                    Some(rel),
+                    ".vpatch.json patches belong under patches/, not stream/.",
+                ));
+            } else {
+                validate_vpatch_json_text(rel, bytes, &mut errors, &mut warnings);
+            }
         }
         if low.starts_with("modshop/") && low.ends_with(".modshop.json") {
             modshop_count += 1;
@@ -1209,7 +1559,7 @@ pub fn validate_package_map(
         }
     }
 
-    // Sidecar cross-checks (.like and .needs)
+    // Sidecar cross-checks (.like, .needs, and .textures)
     for rel in files.keys() {
         let low = rel.to_ascii_lowercase();
         if let Some(base) = low.strip_suffix(".like") {
@@ -1237,6 +1587,23 @@ pub fn validate_package_map(
                     "vfs",
                     Some(rel),
                     format!("No matching staged model found for sidecar '{rel}'."),
+                ));
+            }
+        }
+        if let Some(base) = low.strip_suffix(".textures") {
+            if !low.starts_with("stream/") {
+                warnings.push(finding(
+                    "warning",
+                    "vfs",
+                    Some(rel),
+                    ".textures sidecars belong next to model files under stream/.",
+                ));
+            } else if !stream_models.contains(base) {
+                warnings.push(finding(
+                    "warning",
+                    "vfs",
+                    Some(rel),
+                    format!("No matching staged model found for .textures sidecar '{rel}'."),
                 ));
             }
         }
@@ -1317,24 +1684,24 @@ pub fn validate_package_map(
         ));
     }
 
-    // Optional cross-check against runner's installed mods/packages for duplicate asset stems
+    // Full-path multi-mod conflict cross-check against runner's installed packages/mods/plugins.
     if let Some(runner) = runner_root.filter(|p| p.is_dir()) {
-        for rel in files.keys() {
-            let low = rel.to_ascii_lowercase();
-            if low.starts_with("stream/") {
-                let leaf = rel.rsplit('/').next().unwrap_or("");
-                if let Some((stem, _)) = leaf.rsplit_once('.') {
-                    let status = vise_push::check_conflicts(runner, stem);
-                    if !matches!(status, vise_studio_api::ConflictStatus::Clean | vise_studio_api::ConflictStatus::Removed) {
-                        warnings.push(finding(
-                            "warning",
-                            "conflict",
-                            Some(rel),
-                            format!("Asset '{stem}' also exists in runner loose mods/ ({status:?}); check VFS priority before launch."),
-                        ));
-                    }
-                }
-            }
+        let conflict_report = vise_push::analyze_package_conflicts(
+            runner,
+            package_id,
+            manifest_load_order,
+            files,
+        );
+        for c in conflict_report.conflicts {
+            warnings.push(finding(
+                "warning",
+                "conflict",
+                Some(&c.staged_path),
+                format!(
+                    "[{}] Collides with {} ({}) — {} (Winner: {}).",
+                    c.category, c.other_mod, c.other_path, c.reason, c.winner
+                ),
+            ));
         }
     }
 
@@ -1377,14 +1744,16 @@ pub fn validate_package_dir_on_disk(dir: &Path) -> Result<PackageValidationRepor
         .unwrap_or("unknown")
         .to_string();
     let mut files = BTreeMap::new();
-    collect_disk_files(dir, dir, &mut files, 0)?;
-    Ok(validate_package_map(&package_id, &files, None))
+    let mut actual_sizes = BTreeMap::new();
+    collect_disk_files(dir, dir, &mut files, &mut actual_sizes, 0)?;
+    Ok(validate_package_map_with_sizes(&package_id, &files, Some(&actual_sizes), None))
 }
 
 fn collect_disk_files(
     root: &Path,
     dir: &Path,
     out: &mut BTreeMap<String, Vec<u8>>,
+    actual_sizes: &mut BTreeMap<String, u64>,
     depth: u32,
 ) -> Result<()> {
     if depth > 12 {
@@ -1394,7 +1763,7 @@ fn collect_disk_files(
     for entry in rd.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_disk_files(root, &path, out, depth + 1)?;
+            collect_disk_files(root, &path, out, actual_sizes, depth + 1)?;
         } else if path.is_file() {
             let rel = path
                 .strip_prefix(root)
@@ -1402,26 +1771,26 @@ fn collect_disk_files(
                 .to_string_lossy()
                 .replace('\\', "/");
             // Read small text/header files fully for deep validation; for huge binaries (> 4 MiB)
-            // avoid blowing memory during quick directory inspection by checking header/size.
+            // keep memory bounded by reading a 64-byte header while recording the exact true file
+            // size in `actual_sizes` so budget cap checks (512 MiB core / 2 GiB asset) stay exact.
             let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
+            let true_len = meta.len();
             let low = rel.to_ascii_lowercase();
-            let read_full = meta.len() <= 4 * 1024 * 1024
+            let read_full = true_len <= 4 * 1024 * 1024
                 || low == "vise.mod.json"
                 || low.ends_with(".json")
-                || low.ends_with(".luau");
+                || low.ends_with(".luau")
+                || low.ends_with(".textures");
             let bytes = if read_full {
                 fs::read(&path).map_err(|e| e.to_string())?
             } else {
                 let mut f = fs::File::open(&path).map_err(|e| e.to_string())?;
-                let mut head = vec![0u8; 64.min(meta.len() as usize)];
+                let mut head = vec![0u8; 64.min(true_len as usize)];
                 use std::io::Read;
                 let _ = f.read(&mut head);
-                // Preserve exact byte size in budget reporting while keeping memory bounded.
-                // If huge non-text file is > 4 MiB, store header only if it fits or allocate size-accurate placeholder?
-                // Keep exact length only up to 16 MiB, else keep actual bytes read via metadata?
-                // Actually: we only need exact length for budget, so read up to 64 bytes when validating disk dirs is fine if we track sizes separately.
                 head
             };
+            actual_sizes.insert(rel.clone(), true_len);
             out.insert(rel, bytes);
         }
     }
@@ -1638,6 +2007,1218 @@ pub async fn studio_validate_package_dir(package_path: String) -> Result<Package
     .map_err(|e| e.to_string())?
 }
 
+// ---------------------------------------------------------------------------
+// Pre-Ship Multi-Mod Conflict Preview
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+pub fn preview_staged_conflicts_sync(
+    state: &StudioState,
+    mod_name: &str,
+    meta: Option<&PackageMeta>,
+    runner_root: Option<&Path>,
+) -> Result<vise_push::StagedConflictReport> {
+    let package_id = {
+        let trimmed = mod_name.trim();
+        if trimmed.is_empty() {
+            "my-vise-mod".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let load_order = meta.and_then(|m| m.load_order).unwrap_or(0);
+
+    let resolved_runner = runner_root
+        .map(Path::to_path_buf)
+        .or_else(|| state.runner.lock().ok().and_then(|g| g.clone()));
+    let Some(runner) = resolved_runner.filter(|p| p.is_dir()) else {
+        return Ok(vise_push::StagedConflictReport {
+            package_id,
+            runner_path: String::new(),
+            scanned_packages: 0,
+            scanned_loose_files: 0,
+            conflict_count: 0,
+            warning_count: 0,
+            conflicts: Vec::new(),
+            rejected_paths: Vec::new(),
+        });
+    };
+
+    let files = match v3::build_staged_package_map(state, None, &package_id, meta) {
+        Ok(map) => map,
+        Err(_) => {
+            // Fall back to direct staged entries if RPF rebuild session is closed.
+            let staged = state.staged.lock().map_err(|e| e.to_string())?.clone();
+            let mut map = BTreeMap::new();
+            for item in staged {
+                let rel = item.rel_path.replace('\\', "/");
+                map.insert(rel, item.bytes);
+            }
+            map
+        }
+    };
+
+    Ok(vise_push::analyze_package_conflicts(
+        &runner,
+        &package_id,
+        load_order,
+        &files,
+    ))
+}
+
+// Wired into lib.rs generate_handler![] on merge.
+#[allow(dead_code)]
+#[tauri::command]
+pub async fn studio_preview_staged_conflicts(
+    mod_name: String,
+    meta: Option<PackageMeta>,
+    runner_path: Option<String>,
+    state: tauri::State<'_, StudioState>,
+) -> Result<vise_push::StagedConflictReport> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let runner_ref = runner_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Path::new);
+        preview_staged_conflicts_sync(&state, &mod_name, meta.as_ref(), runner_ref)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+// ---------------------------------------------------------------------------
+// Staged Luau Script Editor & Static Linter
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+pub fn validate_staged_script_path(raw: &str) -> Result<String> {
+    let norm = vise_push::normalize_package_path(raw)
+        .ok_or_else(|| "Invalid script path: traversal, absolute paths, colons, and control characters are rejected.".to_string())?;
+    if norm.len() > 250 {
+        return Err("Script path exceeds 250-byte VISE local path limit.".into());
+    }
+    if norm.eq_ignore_ascii_case("settings.json") {
+        return Ok("settings.json".into());
+    }
+    let low = norm.to_ascii_lowercase();
+    if !low.starts_with("scripts/") || !low.ends_with(".luau") {
+        return Err("Only 'scripts/<name>.luau' files and 'settings.json' can be edited in the Luau Script Editor.".into());
+    }
+    let tail = &norm["scripts/".len()..];
+    if tail.len() <= ".luau".len() {
+        return Err("Script filename must not be empty before '.luau'.".into());
+    }
+    for seg in tail.split('/') {
+        if seg.is_empty() || seg.starts_with('.') {
+            return Err(format!("Invalid script path segment '{seg}'."));
+        }
+        if !seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            return Err(format!(
+                "Script segment '{seg}' may only contain ASCII letters, digits, '.', '_' and '-'."
+            ));
+        }
+        let stem = seg.split('.').next().unwrap_or("").to_ascii_lowercase();
+        if is_windows_device_name(&stem) {
+            return Err(format!("'{seg}' uses a reserved Windows device name."));
+        }
+    }
+    Ok(format!("scripts/{tail}"))
+}
+
+fn lint_finding(line: usize, severity: &str, code: &str, message: impl Into<String>) -> LuauLintFindingDto {
+    LuauLintFindingDto {
+        line,
+        severity: severity.into(),
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+fn is_handle_ident(ident: &str) -> bool {
+    let low = ident.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "ped"
+            | "veh"
+            | "vehicle"
+            | "ent"
+            | "entity"
+            | "player_ped"
+            | "target_ped"
+            | "target_veh"
+            | "prop"
+            | "obj"
+            | "handle"
+    ) || low.ends_with("_ped")
+        || low.ends_with("_veh")
+        || low.ends_with("_vehicle")
+        || low.ends_with("_entity")
+        || low.ends_with("_handle")
+}
+
+#[derive(Debug, Clone)]
+enum TokenKind {
+    Word(String),
+    Symbol(String),
+}
+
+#[derive(Debug, Clone)]
+struct LuauToken {
+    line: usize,
+    kind: TokenKind,
+}
+
+fn tokenize_luau(src: &str) -> (Vec<LuauToken>, Vec<LuauLintFindingDto>) {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut tokens = Vec::new();
+    let mut diags = Vec::new();
+
+    let match_long_open = |pos: usize| -> Option<(usize, usize)> {
+        if pos >= len || bytes[pos] != b'[' {
+            return None;
+        }
+        let mut eq = 0usize;
+        let mut j = pos + 1;
+        while j < len && bytes[j] == b'=' {
+            eq += 1;
+            j += 1;
+        }
+        if j < len && bytes[j] == b'[' {
+            Some((eq, j + 1))
+        } else {
+            None
+        }
+    };
+
+    let skip_long_bracket = |mut pos: usize, eq: usize, line: &mut usize| -> Option<usize> {
+        while pos < len {
+            if bytes[pos] == b'\n' {
+                *line += 1;
+                pos += 1;
+                continue;
+            }
+            if bytes[pos] == b']' {
+                let mut j = pos + 1;
+                let mut count = 0usize;
+                while j < len && bytes[j] == b'=' && count < eq {
+                    count += 1;
+                    j += 1;
+                }
+                if count == eq && j < len && bytes[j] == b']' {
+                    return Some(j + 1);
+                }
+            }
+            pos += 1;
+        }
+        None
+    };
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Comments: -- or --[[...]]
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            let start_line = line;
+            if let Some((eq, body_start)) = match_long_open(i + 2) {
+                match skip_long_bracket(body_start, eq, &mut line) {
+                    Some(end) => i = end,
+                    None => {
+                        diags.push(lint_finding(
+                            start_line,
+                            "error",
+                            "unclosed_comment",
+                            "Unterminated block comment '--[['.",
+                        ));
+                        break;
+                    }
+                }
+            } else {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Long string [[ ... ]]
+        if b == b'[' {
+            if let Some((eq, body_start)) = match_long_open(i) {
+                let start_line = line;
+                match skip_long_bracket(body_start, eq, &mut line) {
+                    Some(end) => {
+                        tokens.push(LuauToken {
+                            line: start_line,
+                            kind: TokenKind::Symbol("STR".into()),
+                        });
+                        i = end;
+                        continue;
+                    }
+                    None => {
+                        diags.push(lint_finding(
+                            start_line,
+                            "error",
+                            "unclosed_string",
+                            "Unterminated long string '[['.",
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        // Quoted or interpolated string ("...", '...', `...`)
+        if matches!(b, b'"' | b'\'' | b'`') {
+            let quote = b;
+            let start_line = line;
+            i += 1;
+            let mut closed = false;
+            while i < len {
+                let c = bytes[i];
+                if c == b'\\' && i + 1 < len {
+                    if bytes[i + 1] == b'\n' {
+                        line += 1;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if c == b'\n' {
+                    if quote != b'`' {
+                        break;
+                    }
+                    line += 1;
+                }
+                if c == quote {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                diags.push(lint_finding(
+                    start_line,
+                    "error",
+                    "unclosed_string",
+                    format!("Unterminated string literal starting with '{}'.", quote as char),
+                ));
+            }
+            tokens.push(LuauToken {
+                line: start_line,
+                kind: TokenKind::Symbol("STR".into()),
+            });
+            continue;
+        }
+        // Identifier or keyword
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = String::from_utf8_lossy(&bytes[start..i]).into_owned();
+            tokens.push(LuauToken {
+                line,
+                kind: TokenKind::Word(word),
+            });
+            continue;
+        }
+        // Numbers
+        if b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_') {
+                i += 1;
+            }
+            let num = String::from_utf8_lossy(&bytes[start..i]).into_owned();
+            tokens.push(LuauToken {
+                line,
+                kind: TokenKind::Symbol(num),
+            });
+            continue;
+        }
+        // Two-char operators
+        if i + 1 < len {
+            let pair = &bytes[i..i + 2];
+            if matches!(
+                pair,
+                b"==" | b"~=" | b"<=" | b">=" | b".." | b"::" | b"->" | b"+=" | b"-=" | b"*=" | b"/="
+            ) {
+                tokens.push(LuauToken {
+                    line,
+                    kind: TokenKind::Symbol(String::from_utf8_lossy(pair).into_owned()),
+                });
+                i += 2;
+                continue;
+            }
+        }
+        tokens.push(LuauToken {
+            line,
+            kind: TokenKind::Symbol((b as char).to_string()),
+        });
+        i += 1;
+    }
+
+    (tokens, diags)
+}
+
+#[allow(dead_code)]
+pub fn lint_luau_source(source: &str) -> (bool, Vec<LuauLintFindingDto>) {
+    let mut diags = Vec::new();
+    if source.len() > MAX_LUAU_SCRIPT_BYTES {
+        diags.push(lint_finding(
+            1,
+            "error",
+            "script_size_cap",
+            format!(
+                "Script is {} bytes (exceeds VISE 256 KiB per-script runtime cap).",
+                source.len()
+            ),
+        ));
+    }
+
+    let (tokens, mut lex_diags) = tokenize_luau(source);
+    diags.append(&mut lex_diags);
+
+    let mut bracket_stack: Vec<(char, usize)> = Vec::new();
+    // Track block openers (`"function" | "if" | "do" | "repeat"`) and whether each is inside a UI callback.
+    let mut block_stack: Vec<(&'static str, usize, bool)> = Vec::new();
+    let mut ui_callback_depth: usize = 0;
+    let mut pending_ui_callback_paren: Option<usize> = None;
+    let mut expr_if_depth: usize = 0;
+
+    let word_at = |idx: usize| -> Option<&str> {
+        match tokens.get(idx).map(|t| &t.kind) {
+            Some(TokenKind::Word(w)) => Some(w.as_str()),
+            _ => None,
+        }
+    };
+    let sym_at = |idx: usize| -> Option<&str> {
+        match tokens.get(idx).map(|t| &t.kind) {
+            Some(TokenKind::Symbol(s)) => Some(s.as_str()),
+            _ => None,
+        }
+    };
+    let is_expr_prefix = |idx: usize| -> bool {
+        if idx == 0 {
+            return false;
+        }
+        match &tokens[idx - 1].kind {
+            TokenKind::Symbol(s) => matches!(
+                s.as_str(),
+                "=" | "(" | "," | "{" | "[" | "+" | "-" | "*" | "/" | ".." | "==" | "~=" | "<" | ">" | "<=" | ">=" | "+=" | "-="
+            ),
+            TokenKind::Word(w) => matches!(w.as_str(), "return" | "and" | "or" | "not" | "then" | "else"),
+        }
+    };
+
+    for i in 0..tokens.len() {
+        let line = tokens[i].line;
+        match &tokens[i].kind {
+            TokenKind::Symbol(s) => {
+                match s.as_str() {
+                    "(" => {
+                        bracket_stack.push(('(', line));
+                        // Detect `vise.ui.on_menu(` or `vise.ui.on_hud(`
+                        if i >= 5
+                            && word_at(i - 5) == Some("vise")
+                            && sym_at(i - 4) == Some(".")
+                            && word_at(i - 3) == Some("ui")
+                            && sym_at(i - 2) == Some(".")
+                            && matches!(word_at(i - 1), Some("on_menu" | "on_hud"))
+                        {
+                            pending_ui_callback_paren = Some(bracket_stack.len());
+                        }
+                    }
+                    "[" => bracket_stack.push(('[', line)),
+                    "{" => bracket_stack.push(('{', line)),
+                    ")" | "]" | "}" => {
+                        let expected = match s.as_str() {
+                            ")" => '(',
+                            "]" => '[',
+                            _ => '{',
+                        };
+                        if let Some(p_depth) = pending_ui_callback_paren {
+                            if s == ")" && bracket_stack.len() <= p_depth {
+                                pending_ui_callback_paren = None;
+                            }
+                        }
+                        match bracket_stack.pop() {
+                            Some((open, _)) if open == expected => {}
+                            Some((open, open_line)) => {
+                                diags.push(lint_finding(
+                                    line,
+                                    "error",
+                                    "bracket_mismatch",
+                                    format!("Unexpected '{s}'; expected closing match for '{open}' opened on line {open_line}."),
+                                ));
+                            }
+                            None => {
+                                diags.push(lint_finding(
+                                    line,
+                                    "error",
+                                    "bracket_mismatch",
+                                    format!("Unmatched closing '{s}'."),
+                                ));
+                            }
+                        }
+                    }
+                    "==" | "~=" | ">" | "<" => {
+                        // Detect 16-byte ViseHandle compared to numeric 0 (e.g., `ped == 0`, `veh ~= 0`, `ped > 0`)
+                        let left_is_handle = i >= 1 && word_at(i - 1).is_some_and(is_handle_ident);
+                        let right_is_zero = sym_at(i + 1) == Some("0") || (s == "<" && sym_at(i + 1) == Some("1"));
+                        let right_is_handle = word_at(i + 1).is_some_and(is_handle_ident);
+                        let left_is_zero = i >= 1 && sym_at(i - 1) == Some("0");
+                        if (left_is_handle && right_is_zero) || (left_is_zero && right_is_handle && matches!(s.as_str(), "==" | "~=")) {
+                            let hname = if left_is_handle {
+                                word_at(i - 1).unwrap_or("handle")
+                            } else {
+                                word_at(i + 1).unwrap_or("handle")
+                            };
+                            diags.push(lint_finding(
+                                line,
+                                "warning",
+                                "handle_zero_compare",
+                                format!(
+                                    "'{hname} {s} 0' pitfall: GTA VI 1.0.2.1 handles are 16-byte binary strings (ViseHandle), not numbers. Use vise.native.handle_valid({hname}) or ({hname} ~= nil and #{hname} == 16)."
+                                ),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            TokenKind::Word(w) => {
+                match w.as_str() {
+                    "function" => {
+                        let is_ui_cb = pending_ui_callback_paren.is_some();
+                        if is_ui_cb {
+                            ui_callback_depth += 1;
+                            pending_ui_callback_paren = None;
+                        }
+                        block_stack.push(("function", line, is_ui_cb));
+                    }
+                    "if" => {
+                        if is_expr_prefix(i) {
+                            expr_if_depth += 1;
+                        } else {
+                            block_stack.push(("if", line, false));
+                        }
+                    }
+                    "else" => {
+                        if expr_if_depth > 0 {
+                            expr_if_depth -= 1;
+                        }
+                    }
+                    "do" => {
+                        block_stack.push(("do", line, false));
+                    }
+                    "repeat" => {
+                        block_stack.push(("repeat", line, false));
+                    }
+                    "until" => {
+                        match block_stack.pop() {
+                            Some(("repeat", _, _)) => {}
+                            Some((other, other_line, was_ui)) => {
+                                if was_ui {
+                                    ui_callback_depth = ui_callback_depth.saturating_sub(1);
+                                }
+                                diags.push(lint_finding(
+                                    line,
+                                    "error",
+                                    "block_mismatch",
+                                    format!("Unexpected 'until' closing '{other}' opened on line {other_line}."),
+                                ));
+                            }
+                            None => {
+                                diags.push(lint_finding(line, "error", "block_mismatch", "Unmatched 'until' without 'repeat'."));
+                            }
+                        }
+                    }
+                    "end" => {
+                        match block_stack.pop() {
+                            Some(("repeat", open_line, _)) => {
+                                diags.push(lint_finding(
+                                    line,
+                                    "error",
+                                    "block_mismatch",
+                                    format!("Unexpected 'end'; 'repeat' opened on line {open_line} must close with 'until'."),
+                                ));
+                            }
+                            Some((_, _, was_ui)) => {
+                                if was_ui {
+                                    ui_callback_depth = ui_callback_depth.saturating_sub(1);
+                                }
+                            }
+                            None => {
+                                diags.push(lint_finding(line, "error", "block_mismatch", "Unmatched 'end' with no open block."));
+                            }
+                        }
+                    }
+                    "call" | "call_by_hash" => {
+                        // Detect `vise.native.call` / `vise.native.call_by_hash`
+                        if i >= 4
+                            && word_at(i - 4) == Some("vise")
+                            && sym_at(i - 3) == Some(".")
+                            && word_at(i - 2) == Some("native")
+                            && sym_at(i - 1) == Some(".")
+                        {
+                            if ui_callback_depth > 0 {
+                                diags.push(lint_finding(
+                                    line,
+                                    "error",
+                                    "native_on_ui_thread",
+                                    format!(
+                                        "vise.native.{w} called inside vise.ui.on_menu / on_hud render callback. Call natives inside vise.on_tick and cache values for UI."
+                                    ),
+                                ));
+                            } else if sym_at(i + 1) == Some("(") {
+                                // Check whether `pcall` or `xpcall` appears earlier on the same line.
+                                let has_pcall_on_line = tokens[..i]
+                                    .iter()
+                                    .rev()
+                                    .take_while(|t| t.line == line)
+                                    .any(|t| matches!(&t.kind, TokenKind::Word(k) if k == "pcall" || k == "xpcall"));
+                                if !has_pcall_on_line {
+                                    diags.push(lint_finding(
+                                        line,
+                                        "warning",
+                                        "native_call_unguarded",
+                                        format!(
+                                            "Direct vise.native.{w}(...) without pcall can abort the tick coroutine on an invalid handle. Wrap in pcall(vise.native.{w}, ...) or use typed vise.* helpers."
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    for (open, open_line) in bracket_stack {
+        diags.push(lint_finding(
+            open_line,
+            "error",
+            "unclosed_bracket",
+            format!("Unclosed '{open}' opened on line {open_line}."),
+        ));
+    }
+    for (block, open_line, _) in block_stack {
+        let closer = if block == "repeat" { "until" } else { "end" };
+        diags.push(lint_finding(
+            open_line,
+            "error",
+            "unclosed_block",
+            format!("Unclosed '{block}' block from line {open_line} (missing '{closer}')."),
+        ));
+    }
+
+    diags.sort_by_key(|d| (d.line, if d.severity == "error" { 0 } else { 1 }));
+    let balanced = !diags.iter().any(|d| d.severity == "error");
+    (balanced, diags)
+}
+
+#[allow(dead_code)]
+pub fn lint_staged_file(rel_path: &str, content: &str) -> (bool, Vec<LuauLintFindingDto>) {
+    if rel_path.eq_ignore_ascii_case("settings.json") {
+        let mut diags = Vec::new();
+        if content.len() > MAX_LUAU_SCRIPT_BYTES {
+            diags.push(lint_finding(
+                1,
+                "warning",
+                "settings_large",
+                format!("settings.json is {} bytes (> 256 KiB).", content.len()),
+            ));
+        }
+        match serde_json::from_str::<Value>(content) {
+            Ok(Value::Object(_)) => {}
+            Ok(_) => diags.push(lint_finding(
+                1,
+                "warning",
+                "settings_root",
+                "settings.json should be a JSON object ({ ... }).",
+            )),
+            Err(err) => diags.push(lint_finding(
+                err.line().max(1),
+                "error",
+                "invalid_json",
+                format!("Invalid JSON: {err}"),
+            )),
+        }
+        let ok = !diags.iter().any(|d| d.severity == "error");
+        return (ok, diags);
+    }
+    lint_luau_source(content)
+}
+
+#[allow(dead_code)]
+pub fn list_staged_scripts_sync(state: &StudioState) -> Result<Vec<StagedScriptEntryDto>> {
+    let staged = state.staged.lock().map_err(|e| e.to_string())?.clone();
+    let mut entries = Vec::new();
+    for item in staged {
+        let rel = item.rel_path.replace('\\', "/");
+        let Ok(clean) = validate_staged_script_path(&rel) else {
+            continue;
+        };
+        let is_settings = clean.eq_ignore_ascii_case("settings.json");
+        let text = String::from_utf8_lossy(&item.bytes);
+        let line_count = text.lines().count().max(1);
+        let (_, diags) = lint_staged_file(&clean, &text);
+        let error_count = diags.iter().filter(|d| d.severity == "error").count();
+        let warning_count = diags.iter().filter(|d| d.severity == "warning").count();
+        let name = clean.rsplit('/').next().unwrap_or(&clean).to_string();
+        entries.push(StagedScriptEntryDto {
+            rel_path: clean,
+            name,
+            kind: if is_settings { "settings" } else { "luau" }.into(),
+            size_bytes: item.bytes.len() as u64,
+            line_count,
+            error_count,
+            warning_count,
+        });
+    }
+    entries.sort_by(|a, b| {
+        let rank = |p: &str| {
+            if p.eq_ignore_ascii_case("scripts/main.luau") {
+                0
+            } else if p.eq_ignore_ascii_case("settings.json") {
+                2
+            } else {
+                1
+            }
+        };
+        rank(&a.rel_path)
+            .cmp(&rank(&b.rel_path))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    Ok(entries)
+}
+
+#[allow(dead_code)]
+pub fn read_staged_script_sync(state: &StudioState, rel_path: &str) -> Result<StagedScriptContentDto> {
+    let clean = validate_staged_script_path(rel_path)?;
+    let staged = state.staged.lock().map_err(|e| e.to_string())?;
+    let found = staged
+        .iter()
+        .find(|item| item.rel_path.replace('\\', "/").eq_ignore_ascii_case(&clean))
+        .ok_or_else(|| format!("Staged file '{clean}' not found."))?;
+    let content = String::from_utf8(found.bytes.clone())
+        .map_err(|_| format!("Staged file '{clean}' is not valid UTF-8."))?;
+    let line_count = content.lines().count().max(1);
+    let size_bytes = content.len() as u64;
+    let (balanced, diagnostics) = lint_staged_file(&clean, &content);
+    let is_settings = clean.eq_ignore_ascii_case("settings.json");
+    let name = clean.rsplit('/').next().unwrap_or(&clean).to_string();
+    Ok(StagedScriptContentDto {
+        rel_path: clean,
+        name,
+        kind: if is_settings { "settings" } else { "luau" }.into(),
+        content,
+        size_bytes,
+        line_count,
+        balanced,
+        diagnostics,
+    })
+}
+
+#[allow(dead_code)]
+pub fn write_staged_script_sync(
+    state: &StudioState,
+    rel_path: &str,
+    content: &str,
+) -> Result<StagedScriptContentDto> {
+    let clean = validate_staged_script_path(rel_path)?;
+    if content.len() > MAX_EDITOR_FILE_BYTES {
+        return Err(format!(
+            "File size ({} bytes) exceeds 1 MiB editor limit.",
+            content.len()
+        ));
+    }
+    let is_settings = clean.eq_ignore_ascii_case("settings.json");
+    if is_settings {
+        serde_json::from_str::<Value>(content)
+            .map_err(|err| format!("settings.json is not valid JSON: {err}"))?;
+    }
+    let bytes = content.as_bytes().to_vec();
+    let name = clean.rsplit('/').next().unwrap_or(&clean).to_string();
+    let item = StagedChange {
+        id: clean.clone(),
+        kind: if is_settings { "config" } else { "script" }.into(),
+        title: name.clone(),
+        target: clean.clone(),
+        source: "Luau Script Editor".into(),
+        size_bytes: bytes.len() as u64,
+        rel_path: clean.clone(),
+        bytes,
+        rebuild: None,
+    };
+    v3::stage_push(state, item)?;
+    let line_count = content.lines().count().max(1);
+    let (balanced, diagnostics) = lint_staged_file(&clean, content);
+    Ok(StagedScriptContentDto {
+        rel_path: clean,
+        name,
+        kind: if is_settings { "settings" } else { "luau" }.into(),
+        content: content.to_string(),
+        size_bytes: content.len() as u64,
+        line_count,
+        balanced,
+        diagnostics,
+    })
+}
+
+#[allow(dead_code)]
+pub fn delete_staged_script_sync(
+    state: &StudioState,
+    rel_path: &str,
+) -> Result<Vec<StagedScriptEntryDto>> {
+    let clean = validate_staged_script_path(rel_path)?;
+    {
+        let mut staged = state.staged.lock().map_err(|e| e.to_string())?;
+        let before = staged.len();
+        staged.retain(|item| !item.rel_path.replace('\\', "/").eq_ignore_ascii_case(&clean));
+        if staged.len() == before {
+            return Err(format!("Staged file '{clean}' not found."));
+        }
+    }
+    list_staged_scripts_sync(state)
+}
+
+// Wired into lib.rs generate_handler![] on merge.
+#[allow(dead_code)]
+#[tauri::command]
+pub fn studio_list_staged_scripts(
+    state: tauri::State<'_, StudioState>,
+) -> Result<Vec<StagedScriptEntryDto>> {
+    list_staged_scripts_sync(&state)
+}
+
+// Wired into lib.rs generate_handler![] on merge.
+#[allow(dead_code)]
+#[tauri::command]
+pub fn studio_read_staged_script(
+    rel_path: String,
+    state: tauri::State<'_, StudioState>,
+) -> Result<StagedScriptContentDto> {
+    read_staged_script_sync(&state, &rel_path)
+}
+
+// Wired into lib.rs generate_handler![] on merge.
+#[allow(dead_code)]
+#[tauri::command]
+pub fn studio_write_staged_script(
+    rel_path: String,
+    content: String,
+    state: tauri::State<'_, StudioState>,
+) -> Result<StagedScriptContentDto> {
+    write_staged_script_sync(&state, &rel_path, &content)
+}
+
+// Wired into lib.rs generate_handler![] on merge.
+#[allow(dead_code)]
+#[tauri::command]
+pub fn studio_delete_staged_script(
+    rel_path: String,
+    state: tauri::State<'_, StudioState>,
+) -> Result<Vec<StagedScriptEntryDto>> {
+    delete_staged_script_sync(&state, &rel_path)
+}
+
+// ---------------------------------------------------------------------------
+// One-Click Mod Project Preset Wizards (VISE 1.4.0)
+// ---------------------------------------------------------------------------
+
+fn validate_preset_mod_id(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed.as_bytes()[0].is_ascii_alphanumeric()
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(
+            "Mod ID must be 1 to 64 ASCII letters, digits, hyphens or underscores, starting with a letter or digit."
+                .into(),
+        );
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "lib" | "examples") || is_windows_device_name(&lower) {
+        return Err(format!("'{trimmed}' is a reserved mod ID."));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn sanitize_luau_str(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace(['\r', '\n'], " ")
+}
+
+#[allow(dead_code)]
+pub fn scaffold_mod_preset_sync(
+    state: &StudioState,
+    preset_kind: &str,
+    mod_id: &str,
+    display_name: &str,
+) -> Result<ScaffoldPresetResultDto> {
+    let clean_id = validate_preset_mod_id(mod_id)?;
+    let clean_name = {
+        let t = display_name.trim();
+        if t.is_empty() {
+            clean_id.clone()
+        } else {
+            t.chars().take(128).collect()
+        }
+    };
+    let kind_norm = preset_kind.trim().to_ascii_lowercase();
+    let luau_name = sanitize_luau_str(&clean_name);
+    let luau_id = sanitize_luau_str(&clean_id);
+
+    let files_to_stage: Vec<(&str, &str, String)> = match kind_norm.as_str() {
+        "luau_script" => {
+            let main_luau = format!(
+r#"-- {clean_name} ({clean_id})
+-- VISE 1.4.0 hot-reloadable Luau script preset
+
+local MOD_ID = (vise.mod and vise.mod.id) or "{luau_id}"
+local MOD_NAME = (vise.mod and vise.mod.name) or "{luau_name}"
+
+-- State inside vise.state survives live DevBridge hot-reloads automatically.
+local st = vise.hotreload.preserve("core", function()
+    return {{
+        enabled = true,
+        ticks = 0,
+        elapsed = 0,
+    }}
+end)
+
+if vise.hotreload.is_reloading() then
+    vise.log(string.format("[%s] hot-reloaded (gen %d, ticks=%d)", MOD_ID, vise.hotreload.generation(), st.ticks))
+else
+    vise.log(string.format("[%s] %s initialized", MOD_ID, MOD_NAME))
+end
+
+vise.on_tick(function(dt)
+    if not st.enabled then
+        return
+    end
+    st.ticks += 1
+    st.elapsed += dt
+    if st.elapsed >= 5.0 then
+        st.elapsed = 0
+        -- Example: safely query player ped via pcall (16-byte ViseHandle)
+        local ok, ped = pcall(vise.native.call, "PLAYER::PLAYER_PED_ID", "->h")
+        if ok and ped ~= nil and #ped == 16 then
+            -- Add your gameplay logic here.
+        end
+    end
+end)
+
+vise.on_unload(function(reason)
+    vise.log(string.format("[%s] unloading (%s)", MOD_ID, tostring(reason)))
+end)
+"#
+            );
+            let settings_json = serde_json::to_string_pretty(&serde_json::json!({
+                "mod_id": clean_id,
+                "display_name": clean_name,
+                "enabled": true,
+                "tick_interval_ms": 100,
+                "debug_log": false,
+            }))
+            .map_err(|e| e.to_string())?
+                + "\n";
+            vec![
+                ("script", "scripts/main.luau", main_luau),
+                ("config", "settings.json", settings_json),
+            ]
+        }
+        "texture_pack" => {
+            let tex_guide = format!(
+r#"# {clean_name} — `textures/` Folder (VISE 1.4.0)
+
+Drop compiled `.dgtex` (DGTX v2) texture overrides or add-on textures into this `textures/` directory.
+
+## How VISE Loads Textures
+- `plugins/vise-textures.asi` scans `packages/{clean_id}/textures/` recursively at startup and serves textures directly through GTA VI 1.0.2.1's DirectStorage `.ttpf` pool reads with zero archive repacking.
+- **Replacing stock textures:** Use VISE Studio's **Textures** tab -> select a texture -> **Replace with PNG** -> **Stage Replacement** (uses `ACTION_REPLACE`).
+- **Adding new textures for add-on models:** Encode with `ACTION_ADD` (key strictly greater than the target `.ttpf` pool's last key) and list the 64-bit hex keys in `stream/addon/<model>.zft.textures` so `vise-vfs` attaches them to the model's external texture list.
+- **Memory budget:** Keep total `.dgtex` assets under the 2 GiB DirectStorage asset tier limit.
+"#
+            );
+            let root_readme = format!(
+r#"# {clean_name} (`{clean_id}`)
+
+VISE 1.4.0 DirectStorage Texture Pack scaffolded by VISE Studio.
+
+## Package Layout
+```text
+{clean_id}/
+├── vise.mod.json       # Generated automatically on Install / Export ZIP
+├── README.md           # Pack overview & install notes
+└── textures/
+    ├── README.md       # .dgtex authoring guide
+    └── <KEY>.dgtex     # Stage your BC1/BC3/BC5/BC7 .dgtex overrides here
+```
+
+## Install
+1. Stage `.dgtex` files from **Textures** or **Add-ons -> Override Path Helper**.
+2. Open **Staged Mod**, review the **Pre-Ship Conflict Preview**, and click **Install & Push Live** or **Export Mod ZIP**.
+"#
+            );
+            vec![
+                ("override", "textures/README.md", tex_guide),
+                ("override", "README.md", root_readme),
+            ]
+        }
+        "audio_engine" => {
+            let engine_aliases = serde_json::to_string_pretty(&serde_json::json!({
+                "schema": "vise.engine_aliases.v1",
+                "aliases": {
+                    format!("{}_car", clean_id.replace('-', "_")): "comet2"
+                }
+            }))
+            .map_err(|e| e.to_string())?
+                + "\n";
+            let audio_readme = format!(
+r#"# {clean_name} — `audio/` Folder (VISE 1.4.0)
+
+## Declarative Engine Sound Aliases (`audio/engine_aliases.json`)
+- Maps add-on vehicle model names (or `0x` 64-bit Murmur3 hashes) to a stock vehicle's engine/exhaust sound (`sultanrs`, `comet2`, `banshee`, etc.).
+- Merged cooperatively across packages in `(load_order, id)` order (first package wins per model).
+
+## Custom RPM-Driven Engine Loops (`vise.audio.engine_bind`)
+- Place looping `.opus` or `.wav` files (e.g. `idle.opus`, `mid.opus`, `high.opus`) in your script audio path and bind them via `vise.audio.engine_bind(veh, {{ mute_stock_engine = true, loops = ... }})`.
+- `mute_stock_engine = true` silences only the vehicle's stock engine/exhaust audio while keeping tires, horn, radio, collisions, and live RPM intact!
+"#
+            );
+            let main_luau = format!(
+r#"-- {clean_name} ({clean_id})
+-- VISE 1.4.0 custom engine audio preset (`vise.audio.engine_bind` + `audio/engine_aliases.json`)
+
+local MOD_ID = (vise.mod and vise.mod.id) or "{luau_id}"
+
+local st = vise.hotreload.preserve("audio_engine", function()
+    return {{
+        bind_id = nil,
+        bound_veh = nil,
+    }}
+end)
+
+local ENGINE_LOOPS = {{
+    {{ path = "idle.opus", rpm = 900 }},
+    {{ path = "mid.opus",  rpm = 3800 }},
+    {{ path = "high.opus", rpm = 7600 }},
+}}
+
+local function unbind_current()
+    if st.bind_id ~= nil then
+        pcall(vise.audio.engine_unbind, st.bind_id)
+        st.bind_id = nil
+        st.bound_veh = nil
+    end
+end
+
+vise.on_tick(function(_dt)
+    local ok_ped, ped = pcall(vise.native.call, "PLAYER::PLAYER_PED_ID", "->h")
+    if not ok_ped or ped == nil or #ped ~= 16 then
+        unbind_current()
+        return
+    end
+
+    local ok_veh, veh = pcall(vise.native.call, "PED::GET_VEHICLE_PED_IS_IN", "h,b->h", ped, false)
+    if not ok_veh or veh == nil or #veh ~= 16 then
+        unbind_current()
+        return
+    end
+
+    if st.bound_veh ~= veh then
+        unbind_current()
+        local ok_bind, bind_id = pcall(vise.audio.engine_bind, veh, {{
+            mute_stock_engine = true,
+            volume = 1.0,
+            near = 4.0,
+            far = 65.0,
+            loops = ENGINE_LOOPS,
+        }})
+        if ok_bind and bind_id ~= nil then
+            st.bind_id = bind_id
+            st.bound_veh = veh
+            vise.log(string.format("[%s] bound custom engine audio (id=%s)", MOD_ID, tostring(bind_id)))
+        end
+    end
+end)
+
+vise.on_unload(function(_reason)
+    unbind_current()
+end)
+"#
+            );
+            vec![
+                ("audio", "audio/README.md", audio_readme),
+                ("audio", "audio/engine_aliases.json", engine_aliases),
+                ("script", "scripts/main.luau", main_luau),
+            ]
+        }
+        "gameplay_service" => {
+            let service_name = format!("{}.service", clean_id.replace('-', "_"));
+            let main_luau = format!(
+r#"-- {clean_name} ({clean_id})
+-- VISE 1.4.0 cross-mod Gameplay Service provider (`vise.services`)
+
+local MOD_ID = (vise.mod and vise.mod.id) or "{luau_id}"
+local SERVICE_NAME = "{service_name}"
+local SERVICE_VERSION = "1.0.0"
+
+local st = vise.hotreload.preserve("service_state", function()
+    return {{
+        enabled = true,
+        counter = 0,
+        last_update = 0,
+    }}
+end)
+
+local api = {{
+    VERSION = SERVICE_VERSION,
+    is_enabled = function()
+        return st.enabled
+    end,
+    set_enabled = function(flag: boolean)
+        st.enabled = not not flag
+        vise.events.emit(SERVICE_NAME .. ".toggled", {{ enabled = st.enabled }})
+        return st.enabled
+    end,
+    get_status = function()
+        return {{
+            mod_id = MOD_ID,
+            enabled = st.enabled,
+            counter = st.counter,
+            generation = vise.hotreload.generation(),
+        }}
+    end,
+    ping = function(tag: string?)
+        st.counter += 1
+        return string.format("pong:%s#%d", tostring(tag or "ok"), st.counter)
+    end,
+}}
+
+vise.services.register(SERVICE_NAME, SERVICE_VERSION, api)
+vise.log(string.format("[%s] registered service '%s' v%s", MOD_ID, SERVICE_NAME, SERVICE_VERSION))
+
+vise.on_tick(function(dt)
+    if not st.enabled then
+        return
+    end
+    st.last_update += dt
+end)
+
+vise.on_unload(function(reason)
+    if reason ~= "reload" then
+        vise.services.unregister(SERVICE_NAME)
+    end
+    vise.log(string.format("[%s] service '%s' unload (%s)", MOD_ID, SERVICE_NAME, tostring(reason)))
+end)
+"#
+            );
+            let settings_json = serde_json::to_string_pretty(&serde_json::json!({
+                "mod_id": clean_id,
+                "display_name": clean_name,
+                "service_name": service_name,
+                "enabled": true,
+                "update_hz": 10,
+                "broadcast_events": true,
+                "debug_log": false,
+            }))
+            .map_err(|e| e.to_string())?
+                + "\n";
+            vec![
+                ("script", "scripts/main.luau", main_luau),
+                ("config", "settings.json", settings_json),
+            ]
+        }
+        other => {
+            return Err(format!(
+                "Unsupported preset_kind '{other}'. Expected one of: luau_script, texture_pack, audio_engine, gameplay_service."
+            ));
+        }
+    };
+
+    let mut staged_dtos = Vec::new();
+    for (kind, rel, text) in files_to_stage {
+        let bytes = text.into_bytes();
+        let title = rel.rsplit('/').next().unwrap_or(rel).to_string();
+        let item = StagedChange {
+            id: rel.to_string(),
+            kind: kind.to_string(),
+            title,
+            target: rel.to_string(),
+            source: format!("Preset wizard ({kind_norm})"),
+            size_bytes: bytes.len() as u64,
+            rel_path: rel.to_string(),
+            bytes,
+            rebuild: None,
+        };
+        staged_dtos.push(v3::stage_push(state, item)?);
+    }
+
+    let meta = PackageMeta {
+        name: Some(clean_name.clone()),
+        version: Some("1.0.0".into()),
+        author: None,
+        load_order: Some(0),
+    };
+    let pkg_files = v3::build_staged_package_map(state, None, &clean_id, Some(&meta))?;
+    let manifest_json = pkg_files
+        .get("vise.mod.json")
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .unwrap_or("{}")
+        .to_string();
+
+    let summary = format!(
+        "Scaffolded '{}' ({}) — {} file(s) staged.",
+        clean_name,
+        kind_norm,
+        staged_dtos.len()
+    );
+
+    Ok(ScaffoldPresetResultDto {
+        preset_kind: kind_norm,
+        mod_id: clean_id,
+        display_name: clean_name,
+        manifest_json,
+        staged: staged_dtos,
+        summary,
+    })
+}
+
+// Wired into lib.rs generate_handler![] on merge.
+#[allow(dead_code)]
+#[tauri::command]
+pub fn studio_scaffold_mod_preset(
+    preset_kind: String,
+    mod_id: String,
+    display_name: String,
+    state: tauri::State<'_, StudioState>,
+) -> Result<ScaffoldPresetResultDto> {
+    scaffold_mod_preset_sync(&state, &preset_kind, &mod_id, &display_name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1734,5 +3315,263 @@ mod tests {
         assert_eq!(report.budget.script_limit, 512);
         assert!(report.warnings.iter().any(|w| w.category == "labels" && w.message.contains("american.json")));
         assert!(report.warnings.iter().any(|w| w.category == "vfs" && w.message.contains("stream/addon/")));
+    }
+
+    #[test]
+    fn disk_validator_tracks_true_file_size_past_4mib_cap() {
+        let base = std::env::temp_dir().join(format!("vise-v7-bigfile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join("big_pack");
+        fs::create_dir_all(dir.join("stream")).unwrap();
+        fs::write(
+            dir.join("vise.mod.json"),
+            br#"{"schema":"vise.mod.v1","id":"big_pack","name":"Big","version":"1.4.0"}"#,
+        )
+        .unwrap();
+        // Create a real > 4 MiB asset file (5 MiB) on disk; old collect_disk_files truncated to 64 bytes!
+        let five_mib: u64 = 5 * 1024 * 1024;
+        let big_file = fs::File::create(dir.join("stream/huge_car.zft")).unwrap();
+        big_file.set_len(five_mib).unwrap();
+        drop(big_file);
+
+        let report = validate_package_dir_on_disk(&dir).unwrap();
+        assert!(report.ok, "{:?}", report.errors);
+        assert_eq!(report.budget.asset_bytes, five_mib);
+
+        // Verify > 512 MiB core cap is caught accurately via actual_sizes without allocating 512 MiB RAM.
+        let mut files = BTreeMap::new();
+        files.insert(
+            "vise.mod.json".into(),
+            br#"{"schema":"vise.mod.v1","id":"over_core","name":"Over","version":"1.4.0"}"#.to_vec(),
+        );
+        files.insert("data/huge.bin".into(), vec![0u8; 64]);
+        let mut sizes = BTreeMap::new();
+        sizes.insert("vise.mod.json".into(), files["vise.mod.json"].len() as u64);
+        sizes.insert("data/huge.bin".into(), MAX_CORE_BYTES + 1024);
+
+        let over = validate_package_map_with_sizes("over_core", &files, Some(&sizes), None);
+        assert!(!over.ok);
+        assert_eq!(over.budget.core_bytes, MAX_CORE_BYTES + 1024 + files["vise.mod.json"].len() as u64);
+        assert!(over.errors.iter().any(|e| e.category == "budget" && e.message.contains("512 MiB")));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn package_validator_validates_textures_sidecars_and_vpatch_json() {
+        let mut good_files = BTreeMap::new();
+        good_files.insert(
+            "vise.mod.json".into(),
+            br#"{"schema":"vise.mod.v1","id":"vpatch_ok","name":"VPatch OK","version":"1.4.0"}"#.to_vec(),
+        );
+        good_files.insert("stream/addon/custom.zft".into(), b"RSC8".to_vec());
+        good_files.insert(
+            "stream/addon/custom.zft.textures".into(),
+            b"# extra textures\n0x1122334455667788\nAABBCCDD11223344\n".to_vec(),
+        );
+        good_files.insert(
+            "patches/handling.vpatch.json".into(),
+            br#"{
+                "schema": "vise.xml_patch.v1",
+                "id": "drift-pack",
+                "target": "common:/data/ai/DefaultVehicleAiHandlingEntry",
+                "priority": 100,
+                "ops": [
+                    { "op": "scale_attr", "xpath": "/CHandlingData/fInitialDriveForce", "attr": "value", "factor": 1.15 },
+                    { "op": "bitset_set", "xpath": "/CHandlingData/Flags", "attr": "value", "bit": 12 }
+                ]
+            }"#.to_vec(),
+        );
+        let good = validate_package_map("vpatch_ok", &good_files, None);
+        assert!(good.ok, "{:?}", good.errors);
+
+        // Broken sidecar + broken vpatch + misplaced vpatch under stream/
+        let mut bad_files = BTreeMap::new();
+        bad_files.insert(
+            "vise.mod.json".into(),
+            br#"{"schema":"vise.mod.v1","id":"vpatch_bad","name":"VPatch Bad","version":"1.4.0"}"#.to_vec(),
+        );
+        bad_files.insert(
+            "stream/car.zft.textures".into(),
+            b"not-a-hex-key\n".to_vec(),
+        );
+        bad_files.insert(
+            "stream/wrong_place.vpatch.json".into(),
+            br#"{"schema":"vise.xml_patch.v1","id":"x","target":"common:/a","ops":[]}"#.to_vec(),
+        );
+        bad_files.insert(
+            "patches/broken.vpatch.json".into(),
+            br#"{
+                "schema": "wrong.v0",
+                "id": "bad",
+                "target": "common:/data/test.meta",
+                "ops": [
+                    { "op": "bitset_set", "xpath": "//Illegal", "attr": "value", "bit": 99 }
+                ]
+            }"#.to_vec(),
+        );
+        let bad = validate_package_map("vpatch_bad", &bad_files, None);
+        assert!(!bad.ok);
+        assert!(bad.errors.iter().any(|e| e.category == "vfs" && e.message.contains("64-bit hex")));
+        assert!(bad.errors.iter().any(|e| e.category == "vpatch" && e.message.contains("not stream/")));
+        assert!(bad.errors.iter().any(|e| e.category == "vpatch" && e.message.contains("vise.xml_patch.v1")));
+        assert!(bad.errors.iter().any(|e| e.category == "vpatch" && e.message.contains("unsupported XPath")));
+        assert!(bad.errors.iter().any(|e| e.category == "vpatch" && e.message.contains("0..=63")));
+    }
+
+    #[test]
+    fn preview_staged_conflicts_reports_cross_mod_collisions() {
+        let runner = std::env::temp_dir().join(format!("vise-v7-conflict-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&runner);
+        fs::create_dir_all(runner.join("packages/existing_mod/patches")).unwrap();
+        fs::write(
+            runner.join("packages/existing_mod/vise.mod.json"),
+            br#"{"schema":"vise.mod.v1","id":"existing_mod","load_order":5}"#,
+        )
+        .unwrap();
+        fs::write(
+            runner.join("packages/existing_mod/patches/a.vpatch.json"),
+            br#"{"schema":"vise.xml_patch.v1","id":"a","target":"common:/data/handling.meta","priority":10,"ops":[{"op":"set_attr","xpath":"/A/B","attr":"value","value":"1"}]}"#,
+        )
+        .unwrap();
+
+        let state = StudioState::new();
+        v3::stage_push(
+            &state,
+            StagedChange {
+                id: "patches/b.vpatch.json".into(),
+                kind: "override".into(),
+                title: "b.vpatch.json".into(),
+                target: "patches/b.vpatch.json".into(),
+                source: "test".into(),
+                size_bytes: 120,
+                rel_path: "patches/b.vpatch.json".into(),
+                bytes: br#"{"schema":"vise.xml_patch.v1","id":"b","target":"common:/data/handling.meta","priority":20,"ops":[{"op":"set_attr","xpath":"/A/B","attr":"value","value":"2"}]}"#.to_vec(),
+                rebuild: None,
+            },
+        )
+        .unwrap();
+
+        let report = preview_staged_conflicts_sync(&state, "new_mod", None, Some(&runner)).unwrap();
+        assert_eq!(report.scanned_packages, 1);
+        assert_eq!(report.conflict_count, 1);
+        assert_eq!(report.conflicts[0].category, "patches");
+        assert_eq!(report.conflicts[0].other_mod, "existing_mod");
+
+        let _ = fs::remove_dir_all(&runner);
+    }
+
+    #[test]
+    fn staged_script_editor_crud_path_confinement_and_luau_linter() {
+        // Path confinement checks
+        assert_eq!(validate_staged_script_path("scripts/main.luau").unwrap(), "scripts/main.luau");
+        assert_eq!(validate_staged_script_path(r"scripts\lib\util.luau").unwrap(), "scripts/lib/util.luau");
+        assert_eq!(validate_staged_script_path("settings.json").unwrap(), "settings.json");
+
+        for bad in [
+            "../evil.luau",
+            "scripts/../evil.luau",
+            "overrides/main.luau",
+            "vise.mod.json",
+            "scripts/.hidden.luau",
+            "scripts/con.luau",
+            "scripts/run.exe",
+            "C:\\scripts\\main.luau",
+            "scripts/null\0.luau",
+        ] {
+            assert!(validate_staged_script_path(bad).is_err(), "expected rejection for {bad:?}");
+        }
+
+        // CRUD round-trip
+        let state = StudioState::new();
+        assert!(list_staged_scripts_sync(&state).unwrap().is_empty());
+
+        let wrote = write_staged_script_sync(
+            &state,
+            "scripts/main.luau",
+            "local x = if true then 1 else 2\nvise.on_tick(function(dt)\n    local ok, ped = pcall(vise.native.call, \"PLAYER::PLAYER_PED_ID\", \"->h\")\nend)\n",
+        )
+        .unwrap();
+        assert!(wrote.balanced, "{:?}", wrote.diagnostics);
+        assert!(wrote.diagnostics.is_empty(), "{:?}", wrote.diagnostics);
+
+        let wrote_cfg = write_staged_script_sync(&state, "settings.json", "{\n  \"enabled\": true\n}\n").unwrap();
+        assert!(wrote_cfg.balanced);
+        assert!(write_staged_script_sync(&state, "settings.json", "{ bad json").is_err());
+
+        let list = list_staged_scripts_sync(&state).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].rel_path, "scripts/main.luau");
+        assert_eq!(list[1].rel_path, "settings.json");
+
+        let read_back = read_staged_script_sync(&state, "scripts/main.luau").unwrap();
+        assert!(read_back.content.contains("PLAYER::PLAYER_PED_ID"));
+
+        let after_del = delete_staged_script_sync(&state, "settings.json").unwrap();
+        assert_eq!(after_del.len(), 1);
+        assert!(delete_staged_script_sync(&state, "settings.json").is_err());
+
+        // Static linter catches all pitfalls
+        let bad_luau = concat!(
+            "local ped = get_ped()\n",
+            "if ped == 0 then\n",
+            "    vise.native.call(\"ENTITY::DOES_ENTITY_EXIST\", \"h->b\", ped)\n",
+            "end\n",
+            "vise.ui.on_hud(function()\n",
+            "    pcall(vise.native.call, \"PLAYER::PLAYER_PED_ID\", \"->h\")\n",
+            "end)\n",
+            "local broken = (1 + 2\n",
+        );
+        let (balanced, diags) = lint_luau_source(bad_luau);
+        assert!(!balanced);
+        assert!(diags.iter().any(|d| d.code == "handle_zero_compare"), "{diags:?}");
+        assert!(diags.iter().any(|d| d.code == "native_call_unguarded"), "{diags:?}");
+        assert!(diags.iter().any(|d| d.code == "native_on_ui_thread"), "{diags:?}");
+        assert!(diags.iter().any(|d| d.code == "unclosed_bracket"), "{diags:?}");
+
+        // > 256 KiB cap
+        let huge = "a".repeat(MAX_LUAU_SCRIPT_BYTES + 16);
+        let (huge_ok, huge_diags) = lint_luau_source(&huge);
+        assert!(!huge_ok);
+        assert!(huge_diags.iter().any(|d| d.code == "script_size_cap"));
+    }
+
+    #[test]
+    fn scaffold_mod_presets_generate_valid_v14_packages() {
+        for (preset, expect_paths) in [
+            ("luau_script", vec!["scripts/main.luau", "settings.json"]),
+            ("texture_pack", vec!["textures/README.md", "README.md"]),
+            ("audio_engine", vec!["audio/README.md", "audio/engine_aliases.json", "scripts/main.luau"]),
+            ("gameplay_service", vec!["scripts/main.luau", "settings.json"]),
+        ] {
+            let state = StudioState::new();
+            let res = scaffold_mod_preset_sync(&state, preset, "vice_demo", "Vice Demo").unwrap();
+            assert_eq!(res.preset_kind, preset);
+            assert_eq!(res.mod_id, "vice_demo");
+            assert!(res.manifest_json.contains("\"vise.mod.v1\""));
+            for path in expect_paths {
+                assert!(
+                    res.staged.iter().any(|s| s.target == path),
+                    "preset {preset} missing {path}: {:?}",
+                    res.staged
+                );
+            }
+            let files = v3::build_staged_package_map(&state, None, "vice_demo", None).unwrap();
+            let report = validate_package_map("vice_demo", &files, None);
+            assert!(report.ok, "preset {preset} validation errors: {:?}", report.errors);
+
+            // Any staged main.luau must pass our Luau static linter cleanly!
+            if let Some(bytes) = files.get("scripts/main.luau") {
+                let src = std::str::from_utf8(bytes).unwrap();
+                let (balanced, diags) = lint_luau_source(src);
+                assert!(balanced, "preset {preset} lint errors: {diags:?}");
+                assert!(diags.is_empty(), "preset {preset} lint warnings: {diags:?}");
+            }
+        }
+
+        let state = StudioState::new();
+        assert!(scaffold_mod_preset_sync(&state, "unknown_preset", "demo", "Demo").is_err());
+        assert!(scaffold_mod_preset_sync(&state, "luau_script", "../bad", "Bad").is_err());
+        assert!(scaffold_mod_preset_sync(&state, "luau_script", "con", "Bad").is_err());
     }
 }

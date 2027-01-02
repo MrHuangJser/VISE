@@ -11,9 +11,48 @@ function kindChip(c) {
   if (c.kind === "timecycle") return "TIMECYCLE";
   if (c.kind === "prop") return "PROP";
   if (c.kind === "script") return "LUAU";
+  if (c.kind === "config") return "JSON";
   if (c.kind === "texture") return "DGTEX";
   if (c.kind === "model") return "MODEL";
   return "XML";
+}
+
+function conflictCategoryLabel(cat) {
+  switch (String(cat || "").toLowerCase()) {
+    case "stream":
+      return "STREAM";
+    case "overrides":
+      return "OVERRIDE";
+    case "patches":
+      return "VPATCH";
+    case "textures":
+      return "TEXTURE";
+    case "labels":
+      return "LABELS";
+    case "audio":
+      return "AUDIO";
+    case "engine_aliases":
+      return "ENGINE ALIAS";
+    case "boot_storage":
+      return "BOOT STORAGE";
+    case "modshop":
+      return "MODSHOP";
+    case "plugins":
+      return "PLUGIN";
+    default:
+      return String(cat || "CONFLICT").toUpperCase();
+  }
+}
+
+function editableScriptRelPath(c) {
+  const target = String(c.target || "").replace(/\\/g, "/");
+  const title = String(c.title || "");
+  if (/^settings\.json$/i.test(target) || /^settings\.json$/i.test(title)) {
+    return "settings.json";
+  }
+  if (/^scripts\/.+\.luau$/i.test(target)) return target;
+  if (c.kind === "script" && /\.luau$/i.test(title)) return "scripts/" + title;
+  return null;
 }
 
 function meter(label, used, limit, formatUsed, formatLimit) {
@@ -44,6 +83,7 @@ export function mount(ctx, options = {}) {
     loadOrder = el("input"),
     preflight = el("section", "preflight-card"),
     changes = el("div", "staged-changes"),
+    conflictCard = el("section", "conflict-card"),
     feedback = el("div", "inline-feedback"),
     installed = el("section", "installed-mods"),
     actions = el("div", "build-actions");
@@ -71,9 +111,13 @@ export function mount(ctx, options = {}) {
 
   let validateTimer = 0;
   let validateSeq = 0;
+  let conflictSeq = 0;
   const scheduleValidate = () => {
     clearTimeout(validateTimer);
-    validateTimer = setTimeout(() => runValidation(), 160);
+    validateTimer = setTimeout(() => {
+      runValidation();
+      runConflictPreview();
+    }, 160);
   };
 
   name.oninput = () => {
@@ -113,20 +157,21 @@ export function mount(ctx, options = {}) {
     l.append(inputEl);
     return l;
   };
+  const runnerTargetEl = el(
+    "div",
+    "runner-target",
+    "Target VISE Runner: " +
+      (ctx.runner()?.label || "Choose a runner in the top bar"),
+  );
   form.append(
     field("Mod Name (Package ID)", name),
     field("Display Name", displayName),
     field("Version", version),
     field("Author", author),
     field("Load Order", loadOrder),
-    el(
-      "div",
-      "runner-target",
-      "Target VISE Runner: " +
-        (ctx.runner()?.label || "Choose a runner in the top bar"),
-    ),
+    runnerTargetEl,
   );
-  content.append(form, preflight, changes, actions, feedback, installed);
+  content.append(form, preflight, changes, conflictCard, actions, feedback, installed);
   root.append(content);
   ctx.stage.append(root);
   let busy = false;
@@ -205,6 +250,122 @@ export function mount(ctx, options = {}) {
     }
   }
 
+  async function runConflictPreview() {
+    const req = ++conflictSeq;
+    if (!ctx.state.staged.length) {
+      conflictCard.hidden = true;
+      return;
+    }
+    conflictCard.hidden = false;
+    const r = ctx.runner();
+    if (!r) {
+      conflictCard.replaceChildren(
+        el("div", "eyebrow", "PRE-SHIP CONFLICT PREVIEW"),
+        el(
+          "p",
+          "muted",
+          "Select a VISE runner in the top bar to scan installed packages, loose mods/, and plugins/ for collisions before shipping.",
+        ),
+      );
+      return;
+    }
+    try {
+      let report;
+      if (ctx.preview && !window.__VISE_MOCK__) {
+        report = {
+          packageId: name.value.trim() || "my-vise-mod",
+          runnerPath: r.path,
+          scannedPackages: 1,
+          scannedLooseFiles: 0,
+          conflictCount: 0,
+          warningCount: 0,
+          conflicts: [],
+          rejectedPaths: [],
+        };
+      } else {
+        report = await ctx.invoke("studio_preview_staged_conflicts", {
+          modName: name.value.trim() || "my-vise-mod",
+          meta: metaPayload(),
+          runnerPath: r.path,
+        });
+      }
+      if (!life.alive || req !== conflictSeq) return;
+      renderConflictPreview(report);
+    } catch (e) {
+      if (!life.alive || req !== conflictSeq) return;
+      conflictCard.replaceChildren(
+        el("div", "eyebrow", "PRE-SHIP CONFLICT PREVIEW"),
+        el("div", "notice error", "Conflict preview unavailable: " + String(e.message || e)),
+      );
+    }
+  }
+
+  function renderConflictPreview(report) {
+    conflictCard.replaceChildren();
+    const hard = report.conflictCount || 0;
+    const warn = report.warningCount || 0;
+    const head = el("div", "head-line");
+    const title =
+      hard > 0
+        ? `Pre-Ship Conflicts: ${hard} conflict${hard === 1 ? "" : "s"}${warn ? `, ${warn} warning${warn === 1 ? "" : "s"}` : ""}`
+        : warn > 0
+          ? `Pre-Ship Conflicts: 0 hard conflicts, ${warn} stackable warning${warn === 1 ? "" : "s"}`
+          : `Pre-Ship Conflict Check: Clear (${report.scannedPackages || 0} installed package${report.scannedPackages === 1 ? "" : "s"} scanned)`;
+    const cls = hard > 0 ? "is-error" : warn > 0 ? "is-warn" : "is-ok";
+    head.append(
+      el("strong", cls, title),
+      button("Re-scan Conflicts", () => runConflictPreview()),
+    );
+    conflictCard.append(head);
+
+    if (report.rejectedPaths?.length) {
+      conflictCard.append(
+        el(
+          "div",
+          "finding is-error",
+          `Rejected unsafe path(s): ${report.rejectedPaths.join(", ")}`,
+        ),
+      );
+    }
+
+    if (!report.conflicts?.length) {
+      conflictCard.append(
+        el(
+          "p",
+          "muted",
+          `Checked stream/, overrides/, patches/ (.vpatch.json targets), textures/, labels/, audio/, modshop/, boot_storage.json, engine_aliases.json, and plugins/*.asi against ${ctx.runner()?.label || "active runner"}.`,
+        ),
+      );
+      return;
+    }
+
+    const list = el("div", "conflict-list");
+    for (const c of report.conflicts) {
+      const row = el(
+        "div",
+        "conflict-row " + (c.severity === "conflict" ? "is-conflict" : "is-warning"),
+      );
+      const rowHead = el("div", "conflict-row-head");
+      rowHead.append(
+        el("span", "conflict-badge", conflictCategoryLabel(c.category)),
+        el("strong", "mono", c.stagedPath),
+        el("span", "muted", "vs"),
+        el("span", "mono", `${c.otherMod}: ${c.otherPath}`),
+      );
+      row.append(
+        rowHead,
+        el("div", "", c.reason),
+        el(
+          "small",
+          "mono muted",
+          `Target: ${c.conflictKey} · Winner: ${c.winner}`,
+        ),
+      );
+      list.append(row);
+    }
+    conflictCard.append(list);
+  }
+
   async function build(zip) {
     const r = ctx.runner();
     if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(name.value) ||
@@ -264,13 +425,14 @@ export function mount(ctx, options = {}) {
     changes.replaceChildren();
     if (!ctx.state.staged.length) {
       preflight.hidden = true;
+      conflictCard.hidden = true;
       const empty = el("div", "staged-empty");
       empty.append(
         el("h2", "", "No staged edits yet"),
         el(
           "p",
           "",
-          "Stage vehicle parts, models, textures, labels, modshop kits, configs, or animation scripts to build your VISE mod.",
+          "Stage vehicle parts, models, textures, labels, modshop kits, configs, or Luau scripts to build your VISE mod.",
         ),
       );
       const links = el("div", "card-actions");
@@ -281,14 +443,16 @@ export function mount(ctx, options = {}) {
         ["textures", "Textures"],
         ["archives", "Archives"],
         ["addons", "Add-ons"],
+        ["scripts", "Luau Script Editor"],
       ])
         links.append(button(label, () => ctx.show(v)));
       empty.append(links);
       changes.append(empty);
     } else {
       const header = el("div", "head-line");
-      header.append(
-        el("h2", "", `${ctx.state.staged.length} staged change${ctx.state.staged.length === 1 ? "" : "s"}`),
+      const headerActions = el("div", "toolbar");
+      headerActions.append(
+        button("Edit Luau Scripts", () => ctx.show("scripts")),
         button("Clear All", () =>
           ctx.run(async () => {
             ctx.state.staged = await ctx.invoke("studio_clear_staged");
@@ -297,11 +461,16 @@ export function mount(ctx, options = {}) {
           }),
         ),
       );
+      header.append(
+        el("h2", "", `${ctx.state.staged.length} staged change${ctx.state.staged.length === 1 ? "" : "s"}`),
+        headerActions,
+      );
       changes.append(header);
       for (const c of ctx.state.staged) {
         const row = el("div", "staged-row"),
           text = el("div");
         text.append(el("strong", "", c.title), el("small", "muted", c.target));
+        const scriptRel = editableScriptRelPath(c);
         row.append(
           el(
             "span",
@@ -310,6 +479,13 @@ export function mount(ctx, options = {}) {
           ),
           text,
           el("span", "mono", bytes(c.sizeBytes)),
+        );
+        if (scriptRel) {
+          row.append(
+            button("Edit", () => ctx.show("scripts", { relPath: scriptRel })),
+          );
+        }
+        row.append(
           button("Remove", () =>
             ctx.run(async () => {
               await ctx.invoke("studio_remove_staged", { id: c.id });
@@ -388,6 +564,17 @@ export function mount(ctx, options = {}) {
         installed.append(el("p", "muted", String(e.message || e)));
     }
   }
+  life.onRunnerChanged = (next) => {
+    if (!life.alive) return;
+    runnerTargetEl.textContent =
+      "Target VISE Runner: " + (next?.label || "Choose a runner in the top bar");
+    update();
+    if (ctx.state.staged.length) {
+      runValidation();
+      runConflictPreview();
+    }
+    loadInstalled();
+  };
   life.add(() => clearTimeout(validateTimer));
   life.ready = (async () => {
     await ctx.refreshStaged();
