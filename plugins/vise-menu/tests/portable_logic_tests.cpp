@@ -2506,7 +2506,46 @@ void test_plugin_menu_registry() {
     CHECK(reg.find_submenu("native_mod").has_value());
     CHECK(!reg.find_submenu("luau_demo").has_value());
 
-    // 4. C ABI trampoline round-trip on global registry (cleaned up afterward)
+    // 4. Luau rich-row JSON parsing, live-state preservation, and command emission
+    {
+        std::ofstream ofs(menu_json, std::ios::binary | std::ios::trunc);
+        ofs << R"({
+            "menus": [
+                {
+                    "id": "luau_rich",
+                    "title": "Luau Rich Rows",
+                    "items": [
+                        {"id": "hdr1", "label": "Settings", "type": "header"},
+                        {"id": "info1", "label": "Status", "type": "info", "text": "Active"},
+                        {"id": "count", "label": "Count", "type": "int", "min": 0, "max": 50, "step": 5, "value": 15},
+                        {"id": "scale", "label": "Scale", "type": "float", "min": 0.5, "max": 3.0, "step": 0.5, "value": 1.5},
+                        {"id": "mode", "label": "Mode", "type": "list", "options": ["Low", "Med", "High"], "value": 1}
+                    ]
+                }
+            ]
+        })";
+    }
+    CHECK(reg.sync_json_bridge(true));
+    const auto rich_items = reg.snapshot_items("luau_rich");
+    CHECK(rich_items.size() == 5u);
+    CHECK(rich_items[0].kind == ExtItemKind::Header);
+    CHECK(rich_items[1].kind == ExtItemKind::Info && rich_items[1].info_text == "Active");
+    CHECK(rich_items[2].kind == ExtItemKind::Int && rich_items[2].int_value == 15);
+    CHECK(rich_items[3].kind == ExtItemKind::Float && std::fabs(rich_items[3].float_value - 1.5f) < 1e-5f);
+    CHECK(rich_items[4].kind == ExtItemKind::List && rich_items[4].int_value == 1 && rich_items[4].options.size() == 3u);
+    CHECK(reg.notify_int(rich_items[2].handle, 35));
+    CHECK(reg.notify_float(rich_items[3].handle, 2.5f));
+    CHECK(reg.notify_int(rich_items[4].handle, 2));
+    CHECK(reg.sync_json_bridge(true));
+    const auto rich_after = reg.snapshot_items("luau_rich");
+    CHECK(rich_after.size() == 5u);
+    CHECK(rich_after[2].int_value == 35);
+    CHECK(std::fabs(rich_after[3].float_value - 2.5f) < 1e-5f);
+    CHECK(rich_after[4].int_value == 2);
+    std::filesystem::remove(menu_json, ec);
+    CHECK(!reg.sync_json_bridge(true));
+
+    // 5. C ABI trampoline round-trip on global registry (cleaned up afterward)
     global_plugin_menu_registry().clear();
     vise_menu_ext_handle_t abi_sub = 0u;
     CHECK(ext->register_submenu("abi_test", "ABI Test", "desc", &abi_sub) == VISE_OK);

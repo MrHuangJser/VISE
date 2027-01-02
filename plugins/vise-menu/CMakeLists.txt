@@ -193,6 +193,26 @@ if(VISE_BUILD_HOSTS OR BUILD_TESTING)
         NAME vise.offline.menu_control_pipe_unit
         COMMAND vise_menu_control_pipe_tests
     )
+
+    add_executable(vise_menu_rich_rows_tests
+        tests/plugin_menu_rich_rows_tests.cpp
+    )
+    target_include_directories(vise_menu_rich_rows_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    target_link_libraries(vise_menu_rich_rows_tests PRIVATE
+        vise::sdk
+    )
+    target_compile_features(vise_menu_rich_rows_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(vise_menu_rich_rows_tests PRIVATE /W4 /WX /permissive- /utf-8)
+    else()
+        target_compile_options(vise_menu_rich_rows_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(
+        NAME vise.offline.menu_rich_rows_unit
+        COMMAND vise_menu_rich_rows_tests
+    )
 endif()
 
 if(NOT WIN32 OR NOT VISE_BUILD_MENU_PLUGIN)

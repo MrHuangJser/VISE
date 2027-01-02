@@ -418,6 +418,65 @@ template <typename Fn>
     return true;
 }
 
+// Parses a JSON array of strings `[ "a", "b", ... ]`, sanitizing each entry to
+// `max_text_len`. Fails on malformed syntax, non-string elements, empty items,
+// or counts outside `[1, max_items]`.
+[[nodiscard]] inline bool parse_json_string_array(std::string_view arr,
+                                                  std::size_t max_items,
+                                                  std::size_t max_text_len,
+                                                  std::vector<std::string>& out) {
+    out.clear();
+    if (arr.size() < 2u || arr.front() != '[' || arr.back() != ']') {
+        return false;
+    }
+    std::size_t pos = 1u;
+    const std::size_t arr_end = arr.size() - 1u;
+
+    auto skip_ws = [&]() noexcept {
+        while (pos < arr_end && std::isspace(static_cast<unsigned char>(arr[pos]))) {
+            ++pos;
+        }
+    };
+
+    skip_ws();
+    if (pos >= arr_end) {
+        return false;
+    }
+
+    while (pos < arr_end) {
+        if (arr[pos] != '"' || out.size() >= max_items) {
+            out.clear();
+            return false;
+        }
+        std::string raw_item;
+        if (!menu_settings_detail::parse_quoted_string(arr, pos, raw_item) || pos > arr_end) {
+            out.clear();
+            return false;
+        }
+        std::string clean = sanitize_ext_text(raw_item, max_text_len);
+        if (clean.empty()) {
+            out.clear();
+            return false;
+        }
+        out.push_back(std::move(clean));
+
+        skip_ws();
+        if (pos < arr_end) {
+            if (arr[pos] != ',') {
+                out.clear();
+                return false;
+            }
+            ++pos;
+            skip_ws();
+            if (pos >= arr_end) {
+                out.clear();
+                return false;
+            }
+        }
+    }
+    return !out.empty();
+}
+
 } // namespace plugin_menu_detail
 
 // Thread-safe, append-only registry for third-party C++ .asi plugins and
@@ -830,6 +889,18 @@ public:
             if (!item) {
                 return false;
             }
+            if (item->source == ExtSource::LuauJson) {
+                const int32_t lo = (item->kind == ExtItemKind::List) ? int32_t{0} : item->int_min;
+                const int32_t clamped = std::clamp(value, lo, item->int_max);
+                const std::string_view type_str =
+                    (item->kind == ExtItemKind::List) ? "list" : "int";
+                if (cmd_json_path_.empty() ||
+                    !write_luau_command_int(cmd_json_path_, ++cmd_seq_, item->page_id,
+                                            item->command_id, type_str, clamped)) {
+                    return false;
+                }
+                item->int_value = clamped;
+            }
             cb = item->on_int;
         }
         if (cb) {
@@ -842,12 +913,24 @@ public:
     }
 
     bool notify_float(vise_menu_ext_handle_t handle, float value) {
+        if (!std::isfinite(value)) {
+            return false;
+        }
         std::function<void(float)> cb;
         {
             std::lock_guard<std::mutex> lk(mutex_);
             ItemEntry* item = find_item_locked(handle, ExtItemKind::Float);
             if (!item) {
                 return false;
+            }
+            if (item->source == ExtSource::LuauJson) {
+                const float clamped = std::clamp(value, item->float_min, item->float_max);
+                if (cmd_json_path_.empty() ||
+                    !write_luau_command_float(cmd_json_path_, ++cmd_seq_, item->page_id,
+                                              item->command_id, "float", clamped)) {
+                    return false;
+                }
+                item->float_value = clamped;
             }
             cb = item->on_float;
         }
@@ -1183,11 +1266,24 @@ public:
         }
 
         std::lock_guard<std::mutex> lk(mutex_);
-        // Preserve existing toggle states for matching (page_id, command_id) keys.
+        // Preserve existing live row values for matching (page_id, command_id) keys across reloads.
         std::unordered_map<std::string, bool> prev_toggles;
+        std::unordered_map<std::string, int32_t> prev_ints;
+        std::unordered_map<std::string, float> prev_floats;
+        std::unordered_map<std::string, int32_t> prev_lists;
         for (const auto& item : items_) {
-            if (item.source == ExtSource::LuauJson && item.kind == ExtItemKind::Toggle) {
-                prev_toggles[item.page_id + "|" + item.command_id] = item.toggle_state;
+            if (item.source != ExtSource::LuauJson) {
+                continue;
+            }
+            const std::string key = item.page_id + "|" + item.command_id;
+            if (item.kind == ExtItemKind::Toggle) {
+                prev_toggles[key] = item.toggle_state;
+            } else if (item.kind == ExtItemKind::Int) {
+                prev_ints[key] = item.int_value;
+            } else if (item.kind == ExtItemKind::Float) {
+                prev_floats[key] = item.float_value;
+            } else if (item.kind == ExtItemKind::List) {
+                prev_lists[key] = item.int_value;
             }
         }
 
@@ -1225,10 +1321,44 @@ public:
                 item.kind = pi.kind;
                 item.label = pi.label;
                 item.description = pi.description;
+                item.visible = pi.visible;
                 item.source = ExtSource::LuauJson;
+                const std::string key = pm.id + "|" + pi.id;
                 if (pi.kind == ExtItemKind::Toggle) {
-                    const auto prev_it = prev_toggles.find(pm.id + "|" + pi.id);
-                    item.toggle_state = (prev_it != prev_toggles.end()) ? prev_it->second : pi.initial_value;
+                    const auto prev_it = prev_toggles.find(key);
+                    item.toggle_state = (!pi.force_value && prev_it != prev_toggles.end())
+                        ? prev_it->second
+                        : pi.initial_value;
+                } else if (pi.kind == ExtItemKind::Int) {
+                    item.int_min = pi.int_min;
+                    item.int_max = pi.int_max;
+                    item.int_step = pi.int_step;
+                    const auto prev_it = prev_ints.find(key);
+                    const int32_t raw_val = (!pi.force_value && prev_it != prev_ints.end())
+                        ? prev_it->second
+                        : pi.int_value;
+                    item.int_value = std::clamp(raw_val, pi.int_min, pi.int_max);
+                } else if (pi.kind == ExtItemKind::Float) {
+                    item.float_min = pi.float_min;
+                    item.float_max = pi.float_max;
+                    item.float_step = pi.float_step;
+                    const auto prev_it = prev_floats.find(key);
+                    const float raw_val = (!pi.force_value && prev_it != prev_floats.end())
+                        ? prev_it->second
+                        : pi.float_value;
+                    item.float_value = std::clamp(raw_val, pi.float_min, pi.float_max);
+                } else if (pi.kind == ExtItemKind::List) {
+                    item.options = pi.options;
+                    item.int_min = 0;
+                    item.int_max = pi.int_max;
+                    item.int_step = 1;
+                    const auto prev_it = prev_lists.find(key);
+                    const int32_t raw_idx = (!pi.force_value && prev_it != prev_lists.end())
+                        ? prev_it->second
+                        : pi.int_value;
+                    item.int_value = std::clamp(raw_idx, int32_t{0}, pi.int_max);
+                } else if (pi.kind == ExtItemKind::Info) {
+                    item.info_text = pi.info_text;
                 }
                 items_.push_back(std::move(item));
             }
@@ -1246,6 +1376,18 @@ public:
         std::string description;
         ExtItemKind kind = ExtItemKind::Action;
         bool initial_value = false;
+        int32_t int_value = 0;
+        int32_t int_min = 0;
+        int32_t int_max = 100;
+        int32_t int_step = 1;
+        float float_value = 0.0f;
+        float float_min = 0.0f;
+        float float_max = 1.0f;
+        float float_step = 0.1f;
+        std::vector<std::string> options;
+        std::string info_text;
+        bool visible = true;
+        bool force_value = false;
     };
 
     struct ParsedJsonMenu {
@@ -1328,14 +1470,135 @@ public:
                                 item.id = plugin_menu_detail::sanitize_ext_id(item.label);
                             }
                             item.description = plugin_menu_detail::sanitize_ext_text(item_desc, 240u);
+                            bool visible = true;
+                            if (menu_settings_detail::find_json_bool(iobj, "visible", visible)) {
+                                item.visible = visible;
+                            }
+                            bool force_value = false;
+                            if (menu_settings_detail::find_json_bool(iobj, "force_value", force_value)) {
+                                item.force_value = force_value;
+                            }
                             if (item_type == "toggle") {
                                 item.kind = ExtItemKind::Toggle;
                                 bool bval = false;
                                 if (menu_settings_detail::find_json_bool(iobj, "value", bval)) {
                                     item.initial_value = bval;
                                 }
-                            } else {
+                            } else if (item_type == "int") {
+                                item.kind = ExtItemKind::Int;
+                                int min_v = 0;
+                                int max_v = 100;
+                                int step_v = 1;
+                                double num = 0.0;
+                                if (menu_settings_detail::find_member_value_pos(iobj, "min") != std::string_view::npos) {
+                                    if (!menu_settings_detail::find_json_number(iobj, "min", num) ||
+                                        !menu_settings_detail::try_double_to_int(num, min_v)) {
+                                        return false;
+                                    }
+                                }
+                                if (menu_settings_detail::find_member_value_pos(iobj, "max") != std::string_view::npos) {
+                                    if (!menu_settings_detail::find_json_number(iobj, "max", num) ||
+                                        !menu_settings_detail::try_double_to_int(num, max_v)) {
+                                        return false;
+                                    }
+                                }
+                                if (menu_settings_detail::find_member_value_pos(iobj, "step") != std::string_view::npos) {
+                                    if (!menu_settings_detail::find_json_number(iobj, "step", num) ||
+                                        !menu_settings_detail::try_double_to_int(num, step_v)) {
+                                        return false;
+                                    }
+                                }
+                                if (min_v > max_v || step_v <= 0) {
+                                    return false;
+                                }
+                                int val = min_v;
+                                if (menu_settings_detail::find_member_value_pos(iobj, "value") != std::string_view::npos) {
+                                    if (!menu_settings_detail::find_json_number(iobj, "value", num) ||
+                                        !menu_settings_detail::try_double_to_int(num, val)) {
+                                        return false;
+                                    }
+                                }
+                                item.int_min = static_cast<int32_t>(min_v);
+                                item.int_max = static_cast<int32_t>(max_v);
+                                item.int_step = static_cast<int32_t>(step_v);
+                                item.int_value = std::clamp(static_cast<int32_t>(val), item.int_min, item.int_max);
+                            } else if (item_type == "float") {
+                                item.kind = ExtItemKind::Float;
+                                float min_v = 0.0f;
+                                float max_v = 1.0f;
+                                float step_v = 0.1f;
+                                double num = 0.0;
+                                if (menu_settings_detail::find_member_value_pos(iobj, "min") != std::string_view::npos) {
+                                    if (!menu_settings_detail::find_json_number(iobj, "min", num) ||
+                                        !menu_settings_detail::try_double_to_float(num, min_v)) {
+                                        return false;
+                                    }
+                                }
+                                if (menu_settings_detail::find_member_value_pos(iobj, "max") != std::string_view::npos) {
+                                    if (!menu_settings_detail::find_json_number(iobj, "max", num) ||
+                                        !menu_settings_detail::try_double_to_float(num, max_v)) {
+                                        return false;
+                                    }
+                                }
+                                if (menu_settings_detail::find_member_value_pos(iobj, "step") != std::string_view::npos) {
+                                    if (!menu_settings_detail::find_json_number(iobj, "step", num) ||
+                                        !menu_settings_detail::try_double_to_float(num, step_v)) {
+                                        return false;
+                                    }
+                                }
+                                if (!std::isfinite(min_v) || !std::isfinite(max_v) || !std::isfinite(step_v) ||
+                                    min_v > max_v || step_v <= 0.0f) {
+                                    return false;
+                                }
+                                float val = min_v;
+                                if (menu_settings_detail::find_member_value_pos(iobj, "value") != std::string_view::npos) {
+                                    if (!menu_settings_detail::find_json_number(iobj, "value", num) ||
+                                        !menu_settings_detail::try_double_to_float(num, val)) {
+                                        return false;
+                                    }
+                                }
+                                item.float_min = min_v;
+                                item.float_max = max_v;
+                                item.float_step = step_v;
+                                item.float_value = std::clamp(val, min_v, max_v);
+                            } else if (item_type == "list") {
+                                item.kind = ExtItemKind::List;
+                                std::string_view options_arr;
+                                if (!menu_settings_detail::find_json_array(iobj, "options", options_arr) ||
+                                    !plugin_menu_detail::parse_json_string_array(
+                                        options_arr, kMaxExtListOptions, 80u, item.options)) {
+                                    return false;
+                                }
+                                item.int_min = 0;
+                                item.int_max = static_cast<int32_t>(item.options.size()) - 1;
+                                item.int_step = 1;
+                                int idx = 0;
+                                double num = 0.0;
+                                if (menu_settings_detail::find_member_value_pos(iobj, "value") != std::string_view::npos) {
+                                    if (!menu_settings_detail::find_json_number(iobj, "value", num) ||
+                                        !menu_settings_detail::try_double_to_int(num, idx)) {
+                                        return false;
+                                    }
+                                } else if (menu_settings_detail::find_member_value_pos(iobj, "index") != std::string_view::npos) {
+                                    if (!menu_settings_detail::find_json_number(iobj, "index", num) ||
+                                        !menu_settings_detail::try_double_to_int(num, idx)) {
+                                        return false;
+                                    }
+                                }
+                                item.int_value = std::clamp(static_cast<int32_t>(idx), int32_t{0}, item.int_max);
+                            } else if (item_type == "header") {
+                                item.kind = ExtItemKind::Header;
+                            } else if (item_type == "info") {
+                                item.kind = ExtItemKind::Info;
+                                std::string raw_text;
+                                if (!menu_settings_detail::find_json_string(iobj, "text", raw_text)) {
+                                    (void)menu_settings_detail::find_json_string(iobj, "value", raw_text);
+                                }
+                                item.info_text = plugin_menu_detail::sanitize_ext_text(raw_text, kMaxExtInfoText);
+                            } else if (item_type.empty() || item_type == "action") {
                                 item.kind = ExtItemKind::Action;
+                            } else {
+                                return false;
                             }
                             menu.items.push_back(std::move(item));
                             return true;
@@ -1453,12 +1716,12 @@ private:
             items_.end());
     }
 
-    bool write_luau_command(const std::filesystem::path& cmd_path,
-                                   uint64_t seq,
-                                   std::string_view menu_id,
-                                   std::string_view item_id,
-                                   std::string_view type_str,
-                                   bool value) {
+    bool write_luau_command_raw(const std::filesystem::path& cmd_path,
+                                uint64_t seq,
+                                std::string_view menu_id,
+                                std::string_view item_id,
+                                std::string_view type_str,
+                                std::string_view json_value_literal) {
         std::ostringstream os;
         os << "{\n"
            << "  \"session\": \"" << cmd_session_ << "\",\n"
@@ -1466,9 +1729,60 @@ private:
            << "  \"menu_id\": \"" << menu_settings_detail::escape_json(menu_id) << "\",\n"
            << "  \"item_id\": \"" << menu_settings_detail::escape_json(item_id) << "\",\n"
            << "  \"type\": \"" << menu_settings_detail::escape_json(type_str) << "\",\n"
-           << "  \"value\": " << (value ? "true" : "false") << "\n"
+           << "  \"value\": " << json_value_literal << "\n"
            << "}\n";
         return menu_settings_detail::atomic_write_text_file(cmd_path, os.str());
+    }
+
+    bool write_luau_command(const std::filesystem::path& cmd_path,
+                            uint64_t seq,
+                            std::string_view menu_id,
+                            std::string_view item_id,
+                            std::string_view type_str,
+                            bool value) {
+        return write_luau_command_raw(
+            cmd_path, seq, menu_id, item_id, type_str, value ? "true" : "false");
+    }
+
+    bool write_luau_command_int(const std::filesystem::path& cmd_path,
+                                uint64_t seq,
+                                std::string_view menu_id,
+                                std::string_view item_id,
+                                std::string_view type_str,
+                                int32_t value) {
+        char buf[32]{};
+        const int n = std::snprintf(buf, sizeof(buf), "%d", static_cast<int>(value));
+        if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(buf)) {
+            return false;
+        }
+        return write_luau_command_raw(
+            cmd_path, seq, menu_id, item_id, type_str, std::string_view(buf, static_cast<std::size_t>(n)));
+    }
+
+    bool write_luau_command_float(const std::filesystem::path& cmd_path,
+                                  uint64_t seq,
+                                  std::string_view menu_id,
+                                  std::string_view item_id,
+                                  std::string_view type_str,
+                                  float value) {
+        if (!std::isfinite(value)) {
+            return false;
+        }
+        if (value == 0.0f) {
+            value = 0.0f; // normalize -0.0f
+        }
+        char buf[48]{};
+        const int n = std::snprintf(buf, sizeof(buf), "%.7g", static_cast<double>(value));
+        if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(buf)) {
+            return false;
+        }
+        for (int i = 0; i < n; ++i) {
+            if (buf[i] == ',') {
+                buf[i] = '.';
+            }
+        }
+        return write_luau_command_raw(
+            cmd_path, seq, menu_id, item_id, type_str, std::string_view(buf, static_cast<std::size_t>(n)));
     }
 
     void erase_page_items(std::string_view page_id) {
