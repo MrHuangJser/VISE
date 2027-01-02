@@ -8806,6 +8806,10 @@ type ViseVehicleApi = {
     -- { vehicle = handle, from = number, to = number, gears = number } whenever
     -- the player's current vehicle changes gear.
     get_gear: (vehicle: ViseHandle | number) -> (number?, number?),
+    -- Returns the live 1..8 character ASCII license plate text of a vehicle, or nil.
+    get_plate: (vehicle: ViseHandle | number) -> string?,
+    -- Updates the live license plate text (1..8 printable ASCII chars) and refreshes its shader.
+    set_plate: (vehicle: ViseHandle | number, text: string) -> boolean,
     -- Enables or disables native boot (trunk) storage on a live vehicle.
     -- Optional layout_hash defaults to 0x92FF53C0 (sedan layout) when the
     -- vehicle has a boot door and CVehicleModelInfo+0x36C is 0.
@@ -9276,6 +9280,9 @@ type ViseApi = {
     weapon: ViseWeaponApi,
     spawn: ViseSpawnApi,
     physics: VisePhysicsApi,
+    law: ViseLawApi,
+    ped: VisePedApi,
+    raycast: ViseRaycastApi,
 }
 
 -- Yields the current tick handler for 0..60000 ms of positive host tick time.
@@ -9329,6 +9336,180 @@ type VisePhysicsApi = {
     lease_renew: (lease_id: number, ttl_ms: number?) -> (boolean, string?),
     lease_release: (lease_id: number, delete_prop: boolean?) -> VisePhysicsLeaseReleaseReport,
     lease_status: (lease_id: number) -> ({ [string]: any }?, string?),
+}
+
+type ViseLawDispatchTypes = {
+    INVALID: number,
+    POLICE_AUTOMOBILE: number,
+    POLICE_HELICOPTER: number,
+    FIRE: number,
+    SWAT_AUTOMOBILE: number,
+    AMBULANCE: number,
+    POLICE_RIDERS: number,
+    POLICE_ROADBLOCK: number,
+    SWAT_HELICOPTER: number,
+    POLICE_BOAT: number,
+    ON_FOOT: number,
+    POLICE_DOGS: number,
+    POLICE_PLANE: number,
+}
+
+type ViseLawIncident = {
+    id: number,
+    active: boolean,
+    evasion_state: number,
+    spotted: boolean,
+    lost_track: boolean,
+    time_since_last_seen: number,
+    pursuers: number,
+    last_saw_ped: ViseHandle?,
+    search_radius: number,
+    response_radius: number,
+}
+
+type ViseLawRecognition = {
+    appearance: number,
+    identity: number,
+    vehicle: number,
+    appearance_recognized: boolean,
+    identity_recognized: boolean,
+    vehicle_recognized: boolean,
+}
+
+type ViseLawIgnoreOptions = {
+    police: boolean?,
+    everyone: boolean?,
+    law: boolean?,
+    all_law: boolean?,
+    all_police: boolean?,
+    force_law: boolean?,
+    ambient: boolean?,
+    witnesses: boolean?,
+    witness_reports: boolean?,
+    detection: boolean?,
+    reactions: boolean?,
+    ped_crimes: boolean?,
+    -- True ignores/blocks arrests (sets LAW::_SET_CAN_LAW_ARREST_PED to false).
+    arrest: boolean?,
+}
+
+type ViseLawWantedChangedEvent = {
+    ped: ViseHandle,
+    from: number,
+    to: number,
+    score: number,
+    incident_id: number,
+}
+
+type ViseLawBloodyChangedEvent = {
+    ped: ViseHandle,
+    bloody: boolean,
+    previous: boolean,
+}
+
+type ViseLawApi = {
+    -- Read-only GTA VI 1.0.2.1 DispatchType parEnumData (0..13) table.
+    DISPATCH_TYPE: ViseLawDispatchTypes,
+    -- Returns current wanted star level (0..6) for ped (defaults to local player ped).
+    -- When any script listens to "vise.law.wanted_changed" on vise.events, VISE emits
+    -- ViseLawWantedChangedEvent whenever the local player's star level changes.
+    stars: (ped: ViseHandle?) -> number,
+    -- Immediately sets wanted level (clamped 0..6) for ped (or local player ped).
+    set_stars: (ped_or_level: (ViseHandle | number)?, level: number?) -> boolean,
+    -- Returns global max wanted level cap (0..6).
+    max_stars: () -> number,
+    -- Sets global max wanted level cap (clamped 0..6).
+    set_max_stars: (n: number) -> boolean,
+    -- Returns raw CPedECS_C4A wanted score for ped (defaults to local player ped).
+    score: (ped: ViseHandle?) -> number,
+    -- Immediately clears wanted level and all 3 incident slots for ped.
+    clear: (ped: ViseHandle?) -> boolean,
+    -- Sets per-ped wanted difficulty in [0.0, 1.0] via LAW::_SET_WANTED_LEVEL_DIFFICULTY_FOR_PED.
+    set_difficulty: (ped_or_diff: (ViseHandle | number)?, difficulty: number?) -> boolean,
+    -- Queries active wanted incident telemetry for ped (slot defaults to 0).
+    incident: (ped: ViseHandle?, slot: number?, include_inactive: boolean?) -> ViseLawIncident,
+    -- Queries law recognition state (appearance, identity, vehicle; 3=recognized, 1=unrecognized).
+    recognition: (ped: ViseHandle?, jurisdiction: (number | string)?) -> ViseLawRecognition,
+    configure_clothing_heat: (slot: number | string, id: number | string, enabled: boolean) -> boolean,
+    apply_appearance_heat: (slot: number | string, id: number | string, enabled: boolean) -> boolean,
+    absolve_crimes: (ped: ViseHandle?, faction: (number | string)?, other: ViseHandle?) -> boolean,
+    absolve_recognition: (ped: ViseHandle?, faction: (number | string)?, other: ViseHandle?) -> boolean,
+    clear_crime_record: (ped: (ViseHandle | boolean)?, flag: boolean?) -> boolean,
+    discard_crimes: (ped: ViseHandle?) -> boolean,
+    end_response: (ped: ViseHandle?) -> boolean,
+    suppress_crime_this_frame: (ped: (ViseHandle | number)?, max_sev: number?, crime_hash: (number | string)?, min_sev: number?, flags: number?) -> boolean,
+    set_ignore: (ped_or_opts: (ViseHandle | ViseLawIgnoreOptions)?, opts: ViseLawIgnoreOptions?) -> boolean,
+    set_escape_time: (id: number, seconds: number, include_inactive: boolean?) -> boolean,
+    reset_escape_time: (id: number, include_inactive: boolean?) -> boolean,
+    set_last_seen: (id: number, x: number, y: number, z: number) -> boolean,
+    set_area_radius: (id: number, radius: number, include_inactive: boolean?) -> boolean,
+    set_dispatch_delay: (id: number, seconds: number) -> boolean,
+    set_active_pursuit: (id: number, enabled: boolean) -> boolean,
+    set_chase_enabled: (id: number, enabled: boolean) -> boolean,
+    set_search_enabled: (id: number, enabled: boolean) -> boolean,
+    set_dispatch_cops: (id: number, enabled: boolean) -> boolean,
+    -- Inserts a location into incident `id` via a 16-byte aligned 48-byte descriptor; returns locationId (0 on failure).
+    insert_location: (id: number, x: number, y: number, z: number) -> number,
+    -- Removes locationId (default 0) from incident `id`.
+    remove_location: (id: number, location_id: number?) -> boolean,
+    escalate: (id: number, include_inactive: boolean?) -> boolean,
+    jurisdiction: (ped: ViseHandle?) -> number,
+    is_in_crime_area: (ped: (ViseHandle | number | string)?, faction_type: (number | string)?) -> boolean,
+    is_trespassing: (ped: (ViseHandle | number)?, area_mask: number?) -> boolean,
+    witnesses_active: (ped: ViseHandle?) -> boolean,
+    threat_state: (ped: ViseHandle?) -> number,
+    -- Returns raw CPedECS_C4A+0x10 m_lawFlags u32 bitmask via VISE::_LAW_GET_PED_FLAGS, or nil.
+    flags: (ped: ViseHandle?) -> number?,
+    -- Scans the live ped pool for cop peds within radius meters of (x, y, z), sorted closest-first.
+    get_cops_in_radius: (x: number, y: number, z: number, radius: number, max_results: number?) -> { ViseHandle },
+}
+
+type VisePedApi = {
+    -- Returns true when the ped has visible blood evidence.
+    -- When any script listens to "vise.law.bloody_changed" on vise.events, VISE emits
+    -- ViseLawBloodyChangedEvent whenever the local player's bloody state transitions.
+    is_bloody: (ped: ViseHandle?) -> boolean,
+    is_dirty: (ped: ViseHandle?) -> boolean,
+    fade_damage_zone: (ped: (ViseHandle | number)?, zone: number, rate: number?) -> boolean,
+    clear_blood: (ped: ViseHandle?) -> boolean,
+    clear_blood_zone: (ped: (ViseHandle | number)?, zone: number?) -> boolean,
+    apply_blood_zone: (ped: (ViseHandle | number)?, amount: number?, p2: number?, p3: number?, max_cap: number?) -> boolean,
+    dirt_level: (ped: ViseHandle?) -> number,
+    set_dirt_level: (ped: (ViseHandle | number)?, level: number?) -> boolean,
+    wetness_level: (ped: ViseHandle?) -> number,
+    set_wetness_level: (ped: (ViseHandle | number)?, level: number?) -> boolean,
+    seeing_range: (ped: ViseHandle?) -> number,
+    is_cop: (ped: ViseHandle?) -> boolean,
+    -- Returns a deterministic 64-bit hex fingerprint ("0x%016llX") of the ped's equipped
+    -- outfit and worn item/variant pairs, or nil when unavailable.
+    outfit_fingerprint: (ped: ViseHandle?) -> string?,
+}
+
+type ViseRaycastVec3 = {
+    x: number,
+    y: number,
+    z: number,
+}
+
+type ViseRaycastHit = {
+    hit: boolean,
+    coords: ViseRaycastVec3,
+    normal: ViseRaycastVec3,
+    entity: ViseHandle?,
+    material: number,
+}
+
+type ViseRaycastApi = {
+    -- Clear line-of-sight test between two 16-byte entity handles.
+    has_los: (ent_a: ViseHandle, ent_b: ViseHandle, flag_a: (boolean | number)?, flag_b: (boolean | number)?) -> boolean,
+    -- Clear line-of-sight test from a 16-byte entity handle to world coordinates.
+    has_los_to_coord: (ent: ViseHandle, x: number, y: number, z: number, flag_a: (boolean | number)?, flag_b: (boolean | number)?) -> boolean,
+    -- Lock-free 16-byte aligned ground-Z and surface-normal probe.
+    ground_z: (x: number, y: number, z: number) -> (boolean, number, number, number, number),
+    -- 16-byte aligned synchronous LOS shapetest returning coords, normal, entity, and material hash.
+    probe: (x1: number, y1: number, z1: number, x2: number, y2: number, z2: number, flags: number?, ignore_entity: ViseHandle?, options: number?) -> ViseRaycastHit,
+    -- Casts a 16-byte aligned LOS probe forward from the active gameplay camera (radian Euler angles).
+    from_camera: (max_dist: number?, flags: number?, ignore_entity: ViseHandle?, options: number?) -> ViseRaycastHit,
 }
 
 -- Read-only global VISE runtime API table.

@@ -25,6 +25,7 @@
 #include "hot_state.hpp"
 #include "input_keys.hpp"
 #include "input_pad.hpp"
+#include "law_runtime.hpp"
 #include "luau_config.hpp"
 #include "native_marshal.hpp"
 #include "engine_audio.hpp"
@@ -3110,6 +3111,8 @@ private:
     static int modshop_stats(lua_State*);
     static std::optional<vise_modshop_api_v1> modshop_api(lua_State* vm);
     static int vehicle_get_gear(lua_State*);
+    static int vehicle_get_plate(lua_State*);
+    static int vehicle_set_plate(lua_State*);
     static int durability_is_available(lua_State*);
     static int durability_add_crumple_rule(lua_State*);
     static int durability_remove_crumple_rule(lua_State*);
@@ -3342,6 +3345,61 @@ private:
     static int physics_lease_renew(lua_State*);
     static int physics_lease_release(lua_State*);
     static int physics_lease_status(lua_State*);
+    static int law_stars(lua_State*);
+    static int law_set_stars(lua_State*);
+    static int law_max_stars(lua_State*);
+    static int law_set_max_stars(lua_State*);
+    static int law_score(lua_State*);
+    static int law_clear(lua_State*);
+    static int law_set_difficulty(lua_State*);
+    static int law_incident(lua_State*);
+    static int law_recognition(lua_State*);
+    static int law_configure_clothing_heat(lua_State*);
+    static int law_apply_appearance_heat(lua_State*);
+    static int law_absolve_crimes(lua_State*);
+    static int law_absolve_recognition(lua_State*);
+    static int law_clear_crime_record(lua_State*);
+    static int law_discard_crimes(lua_State*);
+    static int law_end_response(lua_State*);
+    static int law_suppress_crime_this_frame(lua_State*);
+    static int law_set_ignore(lua_State*);
+    static int law_set_escape_time(lua_State*);
+    static int law_reset_escape_time(lua_State*);
+    static int law_set_last_seen(lua_State*);
+    static int law_set_area_radius(lua_State*);
+    static int law_set_dispatch_delay(lua_State*);
+    static int law_set_active_pursuit(lua_State*);
+    static int law_set_chase_enabled(lua_State*);
+    static int law_set_search_enabled(lua_State*);
+    static int law_set_dispatch_cops(lua_State*);
+    static int law_insert_location(lua_State*);
+    static int law_remove_location(lua_State*);
+    static int law_escalate(lua_State*);
+    static int law_jurisdiction(lua_State*);
+    static int law_is_in_crime_area(lua_State*);
+    static int law_is_trespassing(lua_State*);
+    static int law_witnesses_active(lua_State*);
+    static int law_threat_state(lua_State*);
+    static int law_flags(lua_State*);
+    static int law_get_cops_in_radius(lua_State*);
+    static int ped_is_bloody(lua_State*);
+    static int ped_is_dirty(lua_State*);
+    static int ped_fade_damage_zone(lua_State*);
+    static int ped_clear_blood(lua_State*);
+    static int ped_clear_blood_zone(lua_State*);
+    static int ped_apply_blood_zone(lua_State*);
+    static int ped_dirt_level(lua_State*);
+    static int ped_set_dirt_level(lua_State*);
+    static int ped_wetness_level(lua_State*);
+    static int ped_set_wetness_level(lua_State*);
+    static int ped_seeing_range(lua_State*);
+    static int ped_is_cop(lua_State*);
+    static int ped_outfit_fingerprint(lua_State*);
+    static int raycast_has_los(lua_State*);
+    static int raycast_has_los_to_coord(lua_State*);
+    static int raycast_ground_z(lua_State*);
+    static int raycast_probe(lua_State*);
+    static int raycast_from_camera(lua_State*);
     static int gameui_picture_load(lua_State*);
     static int screen_png(lua_State*, bool from_rgba);
     static int capture_png(lua_State* vm) { return screen_png(vm, false); }
@@ -4124,6 +4182,39 @@ void attach_anim_flag_tables(lua_State* vm)
     lua_setfield(vm, -2, "ik_flags");
 }
 
+void attach_law_constant_tables(lua_State* vm)
+{
+    lua_createtable(vm, 0, 13);
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::kDispatchInvalid));
+    lua_setfield(vm, -2, "INVALID");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::kDispatchPoliceAutomobile));
+    lua_setfield(vm, -2, "POLICE_AUTOMOBILE");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::kDispatchPoliceHelicopter));
+    lua_setfield(vm, -2, "POLICE_HELICOPTER");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::kDispatchFire));
+    lua_setfield(vm, -2, "FIRE");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::kDispatchSwatAutomobile));
+    lua_setfield(vm, -2, "SWAT_AUTOMOBILE");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::kDispatchAmbulance));
+    lua_setfield(vm, -2, "AMBULANCE");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::kDispatchPoliceRiders));
+    lua_setfield(vm, -2, "POLICE_RIDERS");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::kDispatchPoliceRoadblock));
+    lua_setfield(vm, -2, "POLICE_ROADBLOCK");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::kDispatchSwatHelicopter));
+    lua_setfield(vm, -2, "SWAT_HELICOPTER");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::kDispatchPoliceBoat));
+    lua_setfield(vm, -2, "POLICE_BOAT");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::kDispatchOnFoot));
+    lua_setfield(vm, -2, "ON_FOOT");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::kDispatchPoliceDogs));
+    lua_setfield(vm, -2, "POLICE_DOGS");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::kDispatchPolicePlane));
+    lua_setfield(vm, -2, "POLICE_PLANE");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "DISPATCH_TYPE");
+}
+
 int Script::install_api(lua_State* vm)
 {
     open_library(vm, "", luaopen_base);
@@ -4452,9 +4543,13 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "modshop");
 
-    lua_createtable(vm, 0, 13);
+    lua_createtable(vm, 0, 15);
     lua_pushcfunction(vm, vehicle_get_gear, "vise.vehicle.get_gear");
     lua_setfield(vm, -2, "get_gear");
+    lua_pushcfunction(vm, vehicle_get_plate, "vise.vehicle.get_plate");
+    lua_setfield(vm, -2, "get_plate");
+    lua_pushcfunction(vm, vehicle_set_plate, "vise.vehicle.set_plate");
+    lua_setfield(vm, -2, "set_plate");
     lua_pushcfunction(vm, vehicle_set_boot_storage, "vise.vehicle.set_boot_storage");
     lua_setfield(vm, -2, "set_boot_storage");
     lua_pushcfunction(vm, vehicle_get_boot_storage, "vise.vehicle.get_boot_storage");
@@ -5038,6 +5133,129 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "lease_status");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "physics");
+
+    lua_createtable(vm, 0, 38);
+    lua_pushcfunction(vm, law_stars, "vise.law.stars");
+    lua_setfield(vm, -2, "stars");
+    lua_pushcfunction(vm, law_set_stars, "vise.law.set_stars");
+    lua_setfield(vm, -2, "set_stars");
+    lua_pushcfunction(vm, law_max_stars, "vise.law.max_stars");
+    lua_setfield(vm, -2, "max_stars");
+    lua_pushcfunction(vm, law_set_max_stars, "vise.law.set_max_stars");
+    lua_setfield(vm, -2, "set_max_stars");
+    lua_pushcfunction(vm, law_score, "vise.law.score");
+    lua_setfield(vm, -2, "score");
+    lua_pushcfunction(vm, law_clear, "vise.law.clear");
+    lua_setfield(vm, -2, "clear");
+    lua_pushcfunction(vm, law_set_difficulty, "vise.law.set_difficulty");
+    lua_setfield(vm, -2, "set_difficulty");
+    lua_pushcfunction(vm, law_incident, "vise.law.incident");
+    lua_setfield(vm, -2, "incident");
+    lua_pushcfunction(vm, law_recognition, "vise.law.recognition");
+    lua_setfield(vm, -2, "recognition");
+    lua_pushcfunction(vm, law_configure_clothing_heat, "vise.law.configure_clothing_heat");
+    lua_setfield(vm, -2, "configure_clothing_heat");
+    lua_pushcfunction(vm, law_apply_appearance_heat, "vise.law.apply_appearance_heat");
+    lua_setfield(vm, -2, "apply_appearance_heat");
+    lua_pushcfunction(vm, law_absolve_crimes, "vise.law.absolve_crimes");
+    lua_setfield(vm, -2, "absolve_crimes");
+    lua_pushcfunction(vm, law_absolve_recognition, "vise.law.absolve_recognition");
+    lua_setfield(vm, -2, "absolve_recognition");
+    lua_pushcfunction(vm, law_clear_crime_record, "vise.law.clear_crime_record");
+    lua_setfield(vm, -2, "clear_crime_record");
+    lua_pushcfunction(vm, law_discard_crimes, "vise.law.discard_crimes");
+    lua_setfield(vm, -2, "discard_crimes");
+    lua_pushcfunction(vm, law_end_response, "vise.law.end_response");
+    lua_setfield(vm, -2, "end_response");
+    lua_pushcfunction(vm, law_suppress_crime_this_frame, "vise.law.suppress_crime_this_frame");
+    lua_setfield(vm, -2, "suppress_crime_this_frame");
+    lua_pushcfunction(vm, law_set_ignore, "vise.law.set_ignore");
+    lua_setfield(vm, -2, "set_ignore");
+    lua_pushcfunction(vm, law_set_escape_time, "vise.law.set_escape_time");
+    lua_setfield(vm, -2, "set_escape_time");
+    lua_pushcfunction(vm, law_reset_escape_time, "vise.law.reset_escape_time");
+    lua_setfield(vm, -2, "reset_escape_time");
+    lua_pushcfunction(vm, law_set_last_seen, "vise.law.set_last_seen");
+    lua_setfield(vm, -2, "set_last_seen");
+    lua_pushcfunction(vm, law_set_area_radius, "vise.law.set_area_radius");
+    lua_setfield(vm, -2, "set_area_radius");
+    lua_pushcfunction(vm, law_set_dispatch_delay, "vise.law.set_dispatch_delay");
+    lua_setfield(vm, -2, "set_dispatch_delay");
+    lua_pushcfunction(vm, law_set_active_pursuit, "vise.law.set_active_pursuit");
+    lua_setfield(vm, -2, "set_active_pursuit");
+    lua_pushcfunction(vm, law_set_chase_enabled, "vise.law.set_chase_enabled");
+    lua_setfield(vm, -2, "set_chase_enabled");
+    lua_pushcfunction(vm, law_set_search_enabled, "vise.law.set_search_enabled");
+    lua_setfield(vm, -2, "set_search_enabled");
+    lua_pushcfunction(vm, law_set_dispatch_cops, "vise.law.set_dispatch_cops");
+    lua_setfield(vm, -2, "set_dispatch_cops");
+    lua_pushcfunction(vm, law_insert_location, "vise.law.insert_location");
+    lua_setfield(vm, -2, "insert_location");
+    lua_pushcfunction(vm, law_remove_location, "vise.law.remove_location");
+    lua_setfield(vm, -2, "remove_location");
+    lua_pushcfunction(vm, law_escalate, "vise.law.escalate");
+    lua_setfield(vm, -2, "escalate");
+    lua_pushcfunction(vm, law_jurisdiction, "vise.law.jurisdiction");
+    lua_setfield(vm, -2, "jurisdiction");
+    lua_pushcfunction(vm, law_is_in_crime_area, "vise.law.is_in_crime_area");
+    lua_setfield(vm, -2, "is_in_crime_area");
+    lua_pushcfunction(vm, law_is_trespassing, "vise.law.is_trespassing");
+    lua_setfield(vm, -2, "is_trespassing");
+    lua_pushcfunction(vm, law_witnesses_active, "vise.law.witnesses_active");
+    lua_setfield(vm, -2, "witnesses_active");
+    lua_pushcfunction(vm, law_threat_state, "vise.law.threat_state");
+    lua_setfield(vm, -2, "threat_state");
+    lua_pushcfunction(vm, law_flags, "vise.law.flags");
+    lua_setfield(vm, -2, "flags");
+    lua_pushcfunction(vm, law_get_cops_in_radius, "vise.law.get_cops_in_radius");
+    lua_setfield(vm, -2, "get_cops_in_radius");
+    attach_law_constant_tables(vm);
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "law");
+
+    lua_createtable(vm, 0, 13);
+    lua_pushcfunction(vm, ped_is_bloody, "vise.ped.is_bloody");
+    lua_setfield(vm, -2, "is_bloody");
+    lua_pushcfunction(vm, ped_is_dirty, "vise.ped.is_dirty");
+    lua_setfield(vm, -2, "is_dirty");
+    lua_pushcfunction(vm, ped_fade_damage_zone, "vise.ped.fade_damage_zone");
+    lua_setfield(vm, -2, "fade_damage_zone");
+    lua_pushcfunction(vm, ped_clear_blood, "vise.ped.clear_blood");
+    lua_setfield(vm, -2, "clear_blood");
+    lua_pushcfunction(vm, ped_clear_blood_zone, "vise.ped.clear_blood_zone");
+    lua_setfield(vm, -2, "clear_blood_zone");
+    lua_pushcfunction(vm, ped_apply_blood_zone, "vise.ped.apply_blood_zone");
+    lua_setfield(vm, -2, "apply_blood_zone");
+    lua_pushcfunction(vm, ped_dirt_level, "vise.ped.dirt_level");
+    lua_setfield(vm, -2, "dirt_level");
+    lua_pushcfunction(vm, ped_set_dirt_level, "vise.ped.set_dirt_level");
+    lua_setfield(vm, -2, "set_dirt_level");
+    lua_pushcfunction(vm, ped_wetness_level, "vise.ped.wetness_level");
+    lua_setfield(vm, -2, "wetness_level");
+    lua_pushcfunction(vm, ped_set_wetness_level, "vise.ped.set_wetness_level");
+    lua_setfield(vm, -2, "set_wetness_level");
+    lua_pushcfunction(vm, ped_seeing_range, "vise.ped.seeing_range");
+    lua_setfield(vm, -2, "seeing_range");
+    lua_pushcfunction(vm, ped_is_cop, "vise.ped.is_cop");
+    lua_setfield(vm, -2, "is_cop");
+    lua_pushcfunction(vm, ped_outfit_fingerprint, "vise.ped.outfit_fingerprint");
+    lua_setfield(vm, -2, "outfit_fingerprint");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "ped");
+
+    lua_createtable(vm, 0, 5);
+    lua_pushcfunction(vm, raycast_has_los, "vise.raycast.has_los");
+    lua_setfield(vm, -2, "has_los");
+    lua_pushcfunction(vm, raycast_has_los_to_coord, "vise.raycast.has_los_to_coord");
+    lua_setfield(vm, -2, "has_los_to_coord");
+    lua_pushcfunction(vm, raycast_ground_z, "vise.raycast.ground_z");
+    lua_setfield(vm, -2, "ground_z");
+    lua_pushcfunction(vm, raycast_probe, "vise.raycast.probe");
+    lua_setfield(vm, -2, "probe");
+    lua_pushcfunction(vm, raycast_from_camera, "vise.raycast.from_camera");
+    lua_setfield(vm, -2, "from_camera");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "raycast");
 
     // A package's identity is fixed for the life of every version of its entry:
     // reading it from the manifest is the script's only view of the folder.
@@ -10377,6 +10595,7 @@ struct Runtime {
         menus.tick_cmd_cache(dt);
         poll_save_loaded_locked();
         poll_vehicle_gear_locked();
+        poll_law_state_locked();
         if (active && active->needs_tick())
             active->tick(dt);
         for (auto& entry : watched) {
@@ -10592,6 +10811,90 @@ struct Runtime {
         gear_track_veh_lo = veh_lo;
         gear_track_veh_hi = veh_hi;
         gear_track_last = gear;
+    }
+
+    void reset_law_tracking_locked() noexcept
+    {
+        law_track_ped_lo = 0u;
+        law_track_ped_hi = 0u;
+        law_track_stars = -1;
+        law_track_bloody = -1;
+    }
+
+    void poll_law_state_locked() noexcept
+    {
+        constexpr std::string_view kWantedEvent = "vise.law.wanted_changed";
+        constexpr std::string_view kBloodyEvent = "vise.law.bloody_changed";
+        const bool listen_wanted = event_bus.has_active_listener(kWantedEvent);
+        const bool listen_bloody = event_bus.has_active_listener(kBloodyEvent);
+        if ((!listen_wanted && !listen_bloody) || !host.has_natives()) {
+            reset_law_tracking_locked();
+            return;
+        }
+
+        const vise::NativeHandle ped = vise::luau::law::resolve_ped_or_player(host, std::nullopt);
+        if (!ped.valid()) {
+            reset_law_tracking_locked();
+            return;
+        }
+
+        if (ped.lo != law_track_ped_lo || ped.hi != law_track_ped_hi) {
+            law_track_ped_lo = ped.lo;
+            law_track_ped_hi = ped.hi;
+            law_track_stars = -1;
+            law_track_bloody = -1;
+        }
+
+        auto make_ped_bytes = [ped]() {
+            std::string bytes(16u, '\0');
+            std::memcpy(bytes.data(), &ped.lo, sizeof(ped.lo));
+            std::memcpy(bytes.data() + sizeof(ped.lo), &ped.hi, sizeof(ped.hi));
+            return bytes;
+        };
+
+        if (listen_wanted) {
+            const int32_t stars = vise::luau::law::get_stars(host, ped);
+            if (law_track_stars >= 0 && stars != law_track_stars &&
+                event_bus.emit_depth() < max_event_emit_depth) {
+                try {
+                    const int32_t score = vise::luau::law::get_score(host, ped);
+                    const auto inc = vise::game::NativeInvoker(host).try_call<int32_t>(
+                        vise::natives::LAW::_GET_WANTED_INCIDENT_FOR_PED, ped, int32_t{0}, false);
+                    const int32_t inc_id = inc.value_or(-1);
+                    vise::luau::DataObject body;
+                    body.emplace("ped", vise::luau::DataValue(make_ped_bytes()));
+                    body.emplace("from", vise::luau::DataValue(static_cast<double>(law_track_stars)));
+                    body.emplace("to", vise::luau::DataValue(static_cast<double>(stars)));
+                    body.emplace("score", vise::luau::DataValue(static_cast<double>(score)));
+                    body.emplace("incident_id", vise::luau::DataValue(static_cast<double>(inc_id)));
+                    const vise::luau::DataValue payload(std::move(body));
+                    (void)event_bus.emit(nullptr, kWantedEvent, payload, true, false, false);
+                } catch (...) {
+                }
+            }
+            law_track_stars = stars;
+        } else {
+            law_track_stars = -1;
+        }
+
+        if (listen_bloody) {
+            const int32_t bloody = vise::luau::law::ped_is_bloody(host, ped) ? 1 : 0;
+            if (law_track_bloody >= 0 && bloody != law_track_bloody &&
+                event_bus.emit_depth() < max_event_emit_depth) {
+                try {
+                    vise::luau::DataObject body;
+                    body.emplace("ped", vise::luau::DataValue(make_ped_bytes()));
+                    body.emplace("bloody", vise::luau::DataValue(bloody != 0));
+                    body.emplace("previous", vise::luau::DataValue(law_track_bloody != 0));
+                    const vise::luau::DataValue payload(std::move(body));
+                    (void)event_bus.emit(nullptr, kBloodyEvent, payload, true, false, false);
+                } catch (...) {
+                }
+            }
+            law_track_bloody = bloody;
+        } else {
+            law_track_bloody = -1;
+        }
     }
 
     void dispatch_ui_locked(bool overlay_open) noexcept
@@ -11772,6 +12075,10 @@ struct Runtime {
     uint64_t gear_track_veh_lo = 0u;
     uint64_t gear_track_veh_hi = 0u;
     int32_t gear_track_last = -1;
+    uint64_t law_track_ped_lo = 0u;
+    uint64_t law_track_ped_hi = 0u;
+    int32_t law_track_stars = -1;
+    int32_t law_track_bloody = -1;
     std::atomic<const vise_spawn_intercept_api_v1*> spawn_bridge{nullptr};
     std::atomic<const vise_anim_pose_api_v1*> pose_api{nullptr};
     std::atomic<const vise_shop_catalog_api_v1*> shop_api{nullptr};
@@ -18131,6 +18438,1014 @@ int Script::physics_lease_status(lua_State* vm)
     return 1;
 }
 
+namespace {
+
+void push_native_handle_or_nil(lua_State* vm, vise::NativeHandle h)
+{
+    if (!h.valid()) {
+        lua_pushnil(vm);
+        return;
+    }
+    char bytes[16]{};
+    std::memcpy(bytes, &h.lo, sizeof(h.lo));
+    std::memcpy(bytes + sizeof(h.lo), &h.hi, sizeof(h.hi));
+    lua_pushlstring(vm, bytes, sizeof(bytes));
+}
+
+// Reads an optional 16-byte Ped handle at `arg_idx`.
+// When `allow_shifted` is true and arg 1 is neither nil nor a string (e.g. a number
+// or table in `vise.law.set_stars(3)` or `vise.law.set_ignore({...})`), treats ped
+// as omitted (defaults to local player ped) and leaves `next_idx = arg_idx`.
+std::optional<vise::NativeHandle> read_optional_ped_arg(lua_State* vm,
+                                                        int arg_idx,
+                                                        bool allow_shifted,
+                                                        int& next_idx)
+{
+    const int tp = lua_type(vm, arg_idx);
+    if (tp == LUA_TNONE || tp == LUA_TNIL) {
+        next_idx = arg_idx + 1;
+        return std::nullopt;
+    }
+    if (tp == LUA_TSTRING) {
+        vise::NativeHandle ped{};
+        (void)read_ped_handle(vm, arg_idx, ped);
+        next_idx = arg_idx + 1;
+        return ped;
+    }
+    if (allow_shifted) {
+        next_idx = arg_idx;
+        return std::nullopt;
+    }
+    luaL_typeerror(vm, arg_idx, "string or nil");
+}
+
+uint32_t read_opt_hash32_arg(lua_State* vm, int idx, uint32_t fallback = 0u)
+{
+    if (lua_isnoneornil(vm, idx))
+        return fallback;
+    const int tp = lua_type(vm, idx);
+    if (tp == LUA_TSTRING) {
+        std::size_t len = 0u;
+        const char* text = lua_tolstring(vm, idx, &len);
+        return compute_joaat(std::string_view(text ? text : "", len));
+    }
+    if (tp == LUA_TNUMBER) {
+        const double num = lua_tonumber(vm, idx);
+        if (!std::isfinite(num))
+            luaL_argerror(vm, idx, "hash must be finite");
+        if (num < 0.0)
+            return static_cast<uint32_t>(static_cast<int32_t>(num));
+        return static_cast<uint32_t>(num);
+    }
+    luaL_typeerror(vm, idx, "number, string, or nil");
+}
+
+uint32_t read_req_hash32_arg(lua_State* vm, int idx)
+{
+    if (lua_isnoneornil(vm, idx))
+        luaL_typeerror(vm, idx, "number or string");
+    return read_opt_hash32_arg(vm, idx, 0u);
+}
+
+bool read_opt_bool_or_nonzero(lua_State* vm, int idx, bool fallback = false)
+{
+    if (lua_isnoneornil(vm, idx))
+        return fallback;
+    if (lua_type(vm, idx) == LUA_TNUMBER)
+        return lua_tonumber(vm, idx) != 0.0;
+    return lua_toboolean(vm, idx) != 0;
+}
+
+void read_opt_ignore_field(lua_State* vm, int table_idx, const char* key, std::optional<bool>& out)
+{
+    lua_getfield(vm, table_idx, key);
+    if (!lua_isnil(vm, -1))
+        out = lua_toboolean(vm, -1) != 0;
+    lua_pop(vm, 1);
+}
+
+void push_raycast_hit(lua_State* vm, const vise::luau::law::RaycastProbeResult& hit)
+{
+    lua_createtable(vm, 0, 5);
+    lua_pushboolean(vm, hit.hit ? 1 : 0);
+    lua_setfield(vm, -2, "hit");
+    push_vec3_table(vm, hit.coords);
+    lua_setfield(vm, -2, "coords");
+    push_vec3_table(vm, hit.normal);
+    lua_setfield(vm, -2, "normal");
+    push_native_handle_or_nil(vm, hit.entity);
+    lua_setfield(vm, -2, "entity");
+    lua_pushnumber(vm, static_cast<double>(hit.material));
+    lua_setfield(vm, -2, "material");
+}
+
+} // namespace
+
+int Script::law_stars(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, false, next);
+    if (self.outside_tick()) {
+        lua_pushnumber(vm, 0.0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::get_stars(self.host_, ped)));
+    return 1;
+}
+
+int Script::law_set_stars(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, true, next);
+    const int32_t level = static_cast<int32_t>(luaL_checkinteger(vm, next));
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::set_stars(self.host_, ped, level) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_max_stars(lua_State* vm)
+{
+    auto& self = script(vm);
+    if (self.outside_tick()) {
+        lua_pushnumber(vm, static_cast<double>(vise::luau::law::kMaxWantedLevel));
+        return 1;
+    }
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::get_max_stars(self.host_)));
+    return 1;
+}
+
+int Script::law_set_max_stars(lua_State* vm)
+{
+    auto& self = script(vm);
+    const int32_t n = static_cast<int32_t>(luaL_checkinteger(vm, 1));
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::law::set_max_stars(self.host_, n) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_score(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, false, next);
+    if (self.outside_tick()) {
+        lua_pushnumber(vm, 0.0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::get_score(self.host_, ped)));
+    return 1;
+}
+
+int Script::law_clear(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, false, next);
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::clear_wanted(self.host_, ped) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_set_difficulty(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, true, next);
+    const float diff = static_cast<float>(luaL_checknumber(vm, next));
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::set_difficulty(self.host_, ped, diff) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_incident(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, true, next);
+    const int32_t slot = static_cast<int32_t>(luaL_optinteger(vm, next, 0));
+    const bool inc_inactive = !lua_isnoneornil(vm, next + 1) && lua_toboolean(vm, next + 1) != 0;
+    vise::luau::law::LawIncidentInfo info{};
+    if (!self.outside_tick()) {
+        const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+        info = vise::luau::law::get_incident(self.host_, ped, slot, inc_inactive);
+    }
+    lua_createtable(vm, 0, 10);
+    lua_pushnumber(vm, static_cast<double>(info.id));
+    lua_setfield(vm, -2, "id");
+    lua_pushboolean(vm, info.active ? 1 : 0);
+    lua_setfield(vm, -2, "active");
+    lua_pushnumber(vm, static_cast<double>(info.evasion_state));
+    lua_setfield(vm, -2, "evasion_state");
+    lua_pushboolean(vm, info.spotted ? 1 : 0);
+    lua_setfield(vm, -2, "spotted");
+    lua_pushboolean(vm, info.lost_track ? 1 : 0);
+    lua_setfield(vm, -2, "lost_track");
+    lua_pushnumber(vm, static_cast<double>(info.time_since_last_seen));
+    lua_setfield(vm, -2, "time_since_last_seen");
+    lua_pushnumber(vm, static_cast<double>(info.pursuers));
+    lua_setfield(vm, -2, "pursuers");
+    push_native_handle_or_nil(vm, info.last_saw_ped);
+    lua_setfield(vm, -2, "last_saw_ped");
+    lua_pushnumber(vm, static_cast<double>(info.search_radius));
+    lua_setfield(vm, -2, "search_radius");
+    lua_pushnumber(vm, static_cast<double>(info.response_radius));
+    lua_setfield(vm, -2, "response_radius");
+    return 1;
+}
+
+int Script::law_recognition(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, true, next);
+    const uint32_t jurisdiction = read_opt_hash32_arg(vm, next, 0u);
+    vise::luau::law::LawRecognitionInfo info{};
+    if (!self.outside_tick()) {
+        const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+        info = vise::luau::law::get_recognition(self.host_, ped, jurisdiction);
+    }
+    lua_createtable(vm, 0, 6);
+    lua_pushnumber(vm, static_cast<double>(info.appearance));
+    lua_setfield(vm, -2, "appearance");
+    lua_pushnumber(vm, static_cast<double>(info.identity));
+    lua_setfield(vm, -2, "identity");
+    lua_pushnumber(vm, static_cast<double>(info.vehicle));
+    lua_setfield(vm, -2, "vehicle");
+    lua_pushboolean(vm, info.appearance_recognized ? 1 : 0);
+    lua_setfield(vm, -2, "appearance_recognized");
+    lua_pushboolean(vm, info.identity_recognized ? 1 : 0);
+    lua_setfield(vm, -2, "identity_recognized");
+    lua_pushboolean(vm, info.vehicle_recognized ? 1 : 0);
+    lua_setfield(vm, -2, "vehicle_recognized");
+    return 1;
+}
+
+int Script::law_configure_clothing_heat(lua_State* vm)
+{
+    auto& self = script(vm);
+    const uint32_t slot = read_req_hash32_arg(vm, 1);
+    const uint32_t id = read_req_hash32_arg(vm, 2);
+    const bool enabled = lua_toboolean(vm, 3) != 0;
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::law::configure_clothing_heat(self.host_, slot, id, enabled) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_apply_appearance_heat(lua_State* vm)
+{
+    auto& self = script(vm);
+    const uint32_t slot = read_req_hash32_arg(vm, 1);
+    const uint32_t id = read_req_hash32_arg(vm, 2);
+    const bool enabled = lua_toboolean(vm, 3) != 0;
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::law::apply_appearance_heat(self.host_, slot, id, enabled) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_absolve_crimes(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, false, next);
+    const uint32_t faction = read_opt_hash32_arg(vm, next, 0u);
+    vise::NativeHandle other{};
+    if (!lua_isnoneornil(vm, next + 1))
+        (void)read_entity_arg(vm, next + 1, other);
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::absolve_crimes(self.host_, ped, faction, other) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_absolve_recognition(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, false, next);
+    const uint32_t faction = read_opt_hash32_arg(vm, next, 0u);
+    vise::NativeHandle other{};
+    if (!lua_isnoneornil(vm, next + 1))
+        (void)read_entity_arg(vm, next + 1, other);
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::absolve_recognition(self.host_, ped, faction, other) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_clear_crime_record(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, true, next);
+    const bool flag = !lua_isnoneornil(vm, next) && lua_toboolean(vm, next) != 0;
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::clear_crime_record(self.host_, ped, flag) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_discard_crimes(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, false, next);
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::discard_crimes(self.host_, ped) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_end_response(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, false, next);
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::end_response(self.host_, ped) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_suppress_crime_this_frame(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, true, next);
+    const int32_t max_sev = static_cast<int32_t>(
+        luaL_optinteger(vm, next, vise::luau::law::kDefaultCrimeMaxSeverity));
+    const uint32_t crime_hash = read_opt_hash32_arg(vm, next + 1, 0u);
+    const int32_t min_sev = static_cast<int32_t>(luaL_optinteger(vm, next + 2, 0));
+    const int32_t flags = static_cast<int32_t>(luaL_optinteger(vm, next + 3, 0));
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::suppress_crime_this_frame(
+                            self.host_, ped, max_sev, crime_hash, min_sev, flags)
+                            ? 1
+                            : 0);
+    return 1;
+}
+
+int Script::law_set_ignore(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, true, next);
+    luaL_checktype(vm, next, LUA_TTABLE);
+
+    vise::luau::law::LawIgnoreOptions opts{};
+    read_opt_ignore_field(vm, next, "police", opts.police);
+    read_opt_ignore_field(vm, next, "everyone", opts.everyone);
+    read_opt_ignore_field(vm, next, "law", opts.law);
+    read_opt_ignore_field(vm, next, "all_law", opts.all_law);
+    read_opt_ignore_field(vm, next, "all_police", opts.all_police);
+    read_opt_ignore_field(vm, next, "force_law", opts.force_law);
+    read_opt_ignore_field(vm, next, "ambient", opts.ambient);
+    read_opt_ignore_field(vm, next, "witnesses", opts.witnesses);
+    read_opt_ignore_field(vm, next, "witness_reports", opts.witness_reports);
+    read_opt_ignore_field(vm, next, "detection", opts.detection);
+    read_opt_ignore_field(vm, next, "reactions", opts.reactions);
+    read_opt_ignore_field(vm, next, "ped_crimes", opts.ped_crimes);
+    read_opt_ignore_field(vm, next, "arrest", opts.arrest);
+
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::set_ignore(self.host_, ped, opts) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_set_escape_time(lua_State* vm)
+{
+    auto& self = script(vm);
+    const int32_t id = static_cast<int32_t>(luaL_checkinteger(vm, 1));
+    const double sec = luaL_checknumber(vm, 2);
+    const bool inc_inactive = !lua_isnoneornil(vm, 3) && lua_toboolean(vm, 3) != 0;
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::law::set_escape_time(self.host_, id, sec, inc_inactive) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_reset_escape_time(lua_State* vm)
+{
+    auto& self = script(vm);
+    const int32_t id = static_cast<int32_t>(luaL_checkinteger(vm, 1));
+    const bool inc_inactive = !lua_isnoneornil(vm, 2) && lua_toboolean(vm, 2) != 0;
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::law::reset_escape_time(self.host_, id, inc_inactive) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_set_last_seen(lua_State* vm)
+{
+    auto& self = script(vm);
+    const int32_t id = static_cast<int32_t>(luaL_checkinteger(vm, 1));
+    const vise::Vec3 pos{
+        static_cast<float>(luaL_checknumber(vm, 2)),
+        static_cast<float>(luaL_checknumber(vm, 3)),
+        static_cast<float>(luaL_checknumber(vm, 4)),
+    };
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::law::set_last_seen(self.host_, id, pos) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_set_area_radius(lua_State* vm)
+{
+    auto& self = script(vm);
+    const int32_t id = static_cast<int32_t>(luaL_checkinteger(vm, 1));
+    const float radius = static_cast<float>(luaL_checknumber(vm, 2));
+    const bool inc_inactive = !lua_isnoneornil(vm, 3) && lua_toboolean(vm, 3) != 0;
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::law::set_area_radius(self.host_, id, radius, inc_inactive) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_set_dispatch_delay(lua_State* vm)
+{
+    auto& self = script(vm);
+    const int32_t id = static_cast<int32_t>(luaL_checkinteger(vm, 1));
+    const float sec = static_cast<float>(luaL_checknumber(vm, 2));
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::law::set_dispatch_delay(self.host_, id, sec) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_set_active_pursuit(lua_State* vm)
+{
+    auto& self = script(vm);
+    const int32_t id = static_cast<int32_t>(luaL_checkinteger(vm, 1));
+    const bool enabled = lua_toboolean(vm, 2) != 0;
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::law::set_active_pursuit(self.host_, id, enabled) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_set_chase_enabled(lua_State* vm)
+{
+    auto& self = script(vm);
+    const int32_t id = static_cast<int32_t>(luaL_checkinteger(vm, 1));
+    const bool enabled = lua_toboolean(vm, 2) != 0;
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::law::set_chase_enabled(self.host_, id, enabled) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_set_search_enabled(lua_State* vm)
+{
+    auto& self = script(vm);
+    const int32_t id = static_cast<int32_t>(luaL_checkinteger(vm, 1));
+    const bool enabled = lua_toboolean(vm, 2) != 0;
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::law::set_search_enabled(self.host_, id, enabled) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_set_dispatch_cops(lua_State* vm)
+{
+    auto& self = script(vm);
+    const int32_t id = static_cast<int32_t>(luaL_checkinteger(vm, 1));
+    const bool enabled = lua_toboolean(vm, 2) != 0;
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::law::set_dispatch_cops(self.host_, id, enabled) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_insert_location(lua_State* vm)
+{
+    auto& self = script(vm);
+    const int32_t id = static_cast<int32_t>(luaL_checkinteger(vm, 1));
+    const vise::Vec3 pos{
+        static_cast<float>(luaL_checknumber(vm, 2)),
+        static_cast<float>(luaL_checknumber(vm, 3)),
+        static_cast<float>(luaL_checknumber(vm, 4)),
+    };
+    if (self.outside_tick()) {
+        lua_pushnumber(vm, 0.0);
+        return 1;
+    }
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::insert_location(self.host_, id, pos)));
+    return 1;
+}
+
+int Script::law_remove_location(lua_State* vm)
+{
+    auto& self = script(vm);
+    const int32_t id = static_cast<int32_t>(luaL_checkinteger(vm, 1));
+    const uint32_t loc_id = read_opt_hash32_arg(vm, 2, 0u);
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::law::remove_location(self.host_, id, loc_id) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_escalate(lua_State* vm)
+{
+    auto& self = script(vm);
+    const int32_t id = static_cast<int32_t>(luaL_checkinteger(vm, 1));
+    const bool inc_inactive = !lua_isnoneornil(vm, 2) && lua_toboolean(vm, 2) != 0;
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::law::escalate_incident(self.host_, id, inc_inactive) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_jurisdiction(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, false, next);
+    if (self.outside_tick()) {
+        lua_pushnumber(vm, 0.0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::get_jurisdiction(self.host_, ped)));
+    return 1;
+}
+
+int Script::law_is_in_crime_area(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, true, next);
+    const uint32_t faction_type = read_opt_hash32_arg(vm, next, 0u);
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::is_in_crime_area(self.host_, ped, faction_type) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_is_trespassing(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, true, next);
+    const uint32_t area_mask = read_opt_hash32_arg(
+        vm, next, vise::luau::law::kDefaultTrespassingAreaMask);
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::is_trespassing(self.host_, ped, area_mask) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_witnesses_active(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, false, next);
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::witnesses_active(self.host_, ped) ? 1 : 0);
+    return 1;
+}
+
+int Script::law_threat_state(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, false, next);
+    if (self.outside_tick()) {
+        lua_pushnumber(vm, 0.0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::get_threat_state(self.host_, ped)));
+    return 1;
+}
+
+int Script::law_flags(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, false, next);
+    if (self.outside_tick()) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    const auto flags = vise::luau::law::get_law_flags(self.host_, ped);
+    if (!flags.has_value()) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    lua_pushnumber(vm, static_cast<double>(*flags));
+    return 1;
+}
+
+int Script::law_get_cops_in_radius(lua_State* vm)
+{
+    auto& self = script(vm);
+    const vise::Vec3 center{
+        static_cast<float>(luaL_checknumber(vm, 1)),
+        static_cast<float>(luaL_checknumber(vm, 2)),
+        static_cast<float>(luaL_checknumber(vm, 3)),
+    };
+    const float radius = static_cast<float>(luaL_checknumber(vm, 4));
+    const int32_t max_res = static_cast<int32_t>(
+        luaL_optinteger(vm, 5, vise::luau::law::kDefaultCopsInRadiusMax));
+    if (self.outside_tick()) {
+        lua_createtable(vm, 0, 0);
+        return 1;
+    }
+    const auto cops = vise::luau::law::get_cops_in_radius(self.host_, center, radius, max_res);
+    lua_createtable(vm, static_cast<int>(cops.size()), 0);
+    for (std::size_t i = 0u; i < cops.size(); ++i) {
+        push_native_handle_or_nil(vm, cops[i]);
+        lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+    }
+    return 1;
+}
+
+int Script::ped_is_bloody(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, false, next);
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::ped_is_bloody(self.host_, ped) ? 1 : 0);
+    return 1;
+}
+
+int Script::ped_is_dirty(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, false, next);
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::ped_is_dirty(self.host_, ped) ? 1 : 0);
+    return 1;
+}
+
+int Script::ped_fade_damage_zone(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, true, next);
+    const int32_t zone = static_cast<int32_t>(luaL_checkinteger(vm, next));
+    const float rate = static_cast<float>(luaL_checknumber(vm, next + 1));
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::ped_fade_damage_zone(self.host_, ped, zone, rate) ? 1 : 0);
+    return 1;
+}
+
+int Script::ped_clear_blood(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, false, next);
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::ped_clear_blood(self.host_, ped) ? 1 : 0);
+    return 1;
+}
+
+int Script::ped_clear_blood_zone(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, true, next);
+    const int32_t zone = static_cast<int32_t>(luaL_checkinteger(vm, next));
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::ped_clear_blood_zone(self.host_, ped, zone) ? 1 : 0);
+    return 1;
+}
+
+int Script::ped_apply_blood_zone(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, true, next);
+    const float amount = static_cast<float>(luaL_checknumber(vm, next));
+    const float p2 = static_cast<float>(luaL_optnumber(vm, next + 1, 0.0));
+    const float p3 = static_cast<float>(luaL_optnumber(vm, next + 2, 0.0));
+    const float max_cap = static_cast<float>(luaL_optnumber(vm, next + 3, 2.0));
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::ped_apply_blood_zone(self.host_, ped, amount, p2, p3, max_cap)
+                            ? 1
+                            : 0);
+    return 1;
+}
+
+int Script::ped_dirt_level(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, false, next);
+    if (self.outside_tick()) {
+        lua_pushnumber(vm, 0.0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::ped_dirt_level(self.host_, ped)));
+    return 1;
+}
+
+int Script::ped_set_dirt_level(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, true, next);
+    const float level = static_cast<float>(luaL_checknumber(vm, next));
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::ped_set_dirt_level(self.host_, ped, level) ? 1 : 0);
+    return 1;
+}
+
+int Script::ped_wetness_level(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, false, next);
+    if (self.outside_tick()) {
+        lua_pushnumber(vm, 0.0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::ped_wetness_level(self.host_, ped)));
+    return 1;
+}
+
+int Script::ped_set_wetness_level(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, true, next);
+    const float level = static_cast<float>(luaL_checknumber(vm, next));
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::ped_set_wetness_level(self.host_, ped, level) ? 1 : 0);
+    return 1;
+}
+
+int Script::ped_seeing_range(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, false, next);
+    if (self.outside_tick()) {
+        lua_pushnumber(vm, 0.0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushnumber(vm, static_cast<double>(vise::luau::law::ped_seeing_range(self.host_, ped)));
+    return 1;
+}
+
+int Script::ped_is_cop(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, false, next);
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    lua_pushboolean(vm, vise::luau::law::ped_is_cop(self.host_, ped) ? 1 : 0);
+    return 1;
+}
+
+int Script::ped_outfit_fingerprint(lua_State* vm)
+{
+    auto& self = script(vm);
+    int next = 2;
+    const auto explicit_ped = read_optional_ped_arg(vm, 1, false, next);
+    if (self.outside_tick()) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    const auto ped = vise::luau::law::resolve_ped_or_player(self.host_, explicit_ped);
+    const auto fp = vise::luau::law::ped_outfit_fingerprint(self.host_, ped);
+    if (!fp.has_value()) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    lua_pushlstring(vm, fp->data(), fp->size());
+    return 1;
+}
+
+int Script::raycast_has_los(lua_State* vm)
+{
+    auto& self = script(vm);
+    vise::NativeHandle ent_a{};
+    vise::NativeHandle ent_b{};
+    (void)read_entity_arg(vm, 1, ent_a);
+    (void)read_entity_arg(vm, 2, ent_b);
+    const bool flag_a = read_opt_bool_or_nonzero(vm, 3, false);
+    const bool flag_b = read_opt_bool_or_nonzero(vm, 4, false);
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::law::raycast_has_los(self.host_, ent_a, ent_b, flag_a, flag_b) ? 1 : 0);
+    return 1;
+}
+
+int Script::raycast_has_los_to_coord(lua_State* vm)
+{
+    auto& self = script(vm);
+    vise::NativeHandle ent{};
+    (void)read_entity_arg(vm, 1, ent);
+    const vise::Vec3 coord{
+        static_cast<float>(luaL_checknumber(vm, 2)),
+        static_cast<float>(luaL_checknumber(vm, 3)),
+        static_cast<float>(luaL_checknumber(vm, 4)),
+    };
+    const bool flag_a = read_opt_bool_or_nonzero(vm, 5, false);
+    const bool flag_b = read_opt_bool_or_nonzero(vm, 6, false);
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::law::raycast_has_los_to_coord(self.host_, ent, coord, flag_a, flag_b)
+                            ? 1
+                            : 0);
+    return 1;
+}
+
+int Script::raycast_ground_z(lua_State* vm)
+{
+    auto& self = script(vm);
+    const vise::Vec3 probe{
+        static_cast<float>(luaL_checknumber(vm, 1)),
+        static_cast<float>(luaL_checknumber(vm, 2)),
+        static_cast<float>(luaL_checknumber(vm, 3)),
+    };
+    vise::luau::law::GroundProbeResult res{};
+    if (!self.outside_tick())
+        res = vise::luau::law::raycast_ground_z(self.host_, probe);
+    lua_pushboolean(vm, res.found ? 1 : 0);
+    lua_pushnumber(vm, static_cast<double>(res.z));
+    lua_pushnumber(vm, static_cast<double>(res.normal.x));
+    lua_pushnumber(vm, static_cast<double>(res.normal.y));
+    lua_pushnumber(vm, static_cast<double>(res.normal.z));
+    return 5;
+}
+
+int Script::raycast_probe(lua_State* vm)
+{
+    auto& self = script(vm);
+    const vise::Vec3 from{
+        static_cast<float>(luaL_checknumber(vm, 1)),
+        static_cast<float>(luaL_checknumber(vm, 2)),
+        static_cast<float>(luaL_checknumber(vm, 3)),
+    };
+    const vise::Vec3 to{
+        static_cast<float>(luaL_checknumber(vm, 4)),
+        static_cast<float>(luaL_checknumber(vm, 5)),
+        static_cast<float>(luaL_checknumber(vm, 6)),
+    };
+    const int32_t flags = static_cast<int32_t>(
+        luaL_optinteger(vm, 7, vise::luau::law::kDefaultRaycastFlags));
+    vise::NativeHandle ignore{};
+    if (!lua_isnoneornil(vm, 8))
+        (void)read_entity_arg(vm, 8, ignore);
+    const int32_t options = static_cast<int32_t>(
+        luaL_optinteger(vm, 9, vise::luau::law::kDefaultRaycastOptions));
+    vise::luau::law::RaycastProbeResult hit{};
+    if (!self.outside_tick())
+        hit = vise::luau::law::raycast_probe(self.host_, from, to, flags, ignore, options);
+    push_raycast_hit(vm, hit);
+    return 1;
+}
+
+int Script::raycast_from_camera(lua_State* vm)
+{
+    auto& self = script(vm);
+    const float max_dist = static_cast<float>(
+        luaL_optnumber(vm, 1, static_cast<double>(vise::luau::law::kDefaultCameraRaycastDist)));
+    const int32_t flags = static_cast<int32_t>(
+        luaL_optinteger(vm, 2, vise::luau::law::kDefaultRaycastFlags));
+    std::optional<vise::NativeHandle> ignore;
+    if (!lua_isnoneornil(vm, 3)) {
+        vise::NativeHandle h{};
+        (void)read_entity_arg(vm, 3, h);
+        ignore = h;
+    }
+    const int32_t options = static_cast<int32_t>(
+        luaL_optinteger(vm, 4, vise::luau::law::kDefaultRaycastOptions));
+    vise::luau::law::RaycastProbeResult hit{};
+    if (!self.outside_tick())
+        hit = vise::luau::law::raycast_from_camera(self.host_, max_dist, flags, ignore, options);
+    push_raycast_hit(vm, hit);
+    return 1;
+}
+
 const vise_shop_catalog_api_v1* Script::shop_api(lua_State* vm)
 {
     const auto* rt = script(vm).owner_runtime();
@@ -20024,6 +21339,49 @@ int Script::vehicle_get_gear(lua_State* vm)
             return 2;
         }
     }
+    return 1;
+}
+
+int Script::vehicle_get_plate(lua_State* vm)
+{
+    auto& self = script(vm);
+    if (self.outside_tick()) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    uint64_t veh_lo = 0u;
+    uint64_t veh_hi = 0u;
+    if (!read_durability_vehicle_handle(vm, 1, veh_lo, veh_hi)) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    const auto plate = vise::luau::law::vehicle_get_plate(self.host_, vise::NativeHandle{veh_lo, veh_hi});
+    if (!plate.has_value()) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    lua_pushlstring(vm, plate->data(), plate->size());
+    return 1;
+}
+
+int Script::vehicle_set_plate(lua_State* vm)
+{
+    auto& self = script(vm);
+    std::size_t text_len = 0u;
+    const char* text = luaL_checklstring(vm, 2, &text_len);
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    uint64_t veh_lo = 0u;
+    uint64_t veh_hi = 0u;
+    if (!read_durability_vehicle_handle(vm, 1, veh_lo, veh_hi)) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const bool ok = vise::luau::law::vehicle_set_plate(
+        self.host_, vise::NativeHandle{veh_lo, veh_hi}, std::string_view(text ? text : "", text_len));
+    lua_pushboolean(vm, ok ? 1 : 0);
     return 1;
 }
 

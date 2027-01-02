@@ -18,6 +18,7 @@
 #include "../src/guarded_read.hpp"
 #include "../src/input_keys.hpp"
 #include "../src/input_pad.hpp"
+#include "../src/law_runtime.hpp"
 #include "../src/linux_evdev_input.hpp"
 #include "../src/luau_config.hpp"
 #include "../src/package_watch.hpp"
@@ -23638,6 +23639,947 @@ bool radio_display_tests()
     return true;
 }
 
+bool law_ped_raycast_tests()
+{
+    struct MockLawWorld {
+        vise::NativeHandle player_ped{101u, 0u};
+        vise::NativeHandle cop_near{201u, 0u};
+        vise::NativeHandle cop_mid{202u, 0u};
+        vise::NativeHandle cop_far{203u, 0u};
+        vise::NativeHandle civ_near{204u, 0u};
+        vise::NativeHandle test_veh{301u, 0u};
+        vise::NativeHandle hit_ent{401u, 0u};
+
+        int32_t stars = 0;
+        int32_t max_stars = 6;
+        int32_t score = 0;
+        float difficulty = 1.0f;
+        int32_t incident_id = 77;
+        bool incident_active = true;
+        int32_t evasion_state = 2;
+        bool spotted = true;
+        bool lost_track = false;
+        float time_since_seen = 1.25f;
+        uint32_t pursuers = 4u;
+        float search_radius = 120.0f;
+        float response_radius = 250.0f;
+
+        uint32_t rec_appearance = 3u;
+        uint32_t rec_identity = 1u;
+        uint32_t rec_vehicle = 3u;
+        unsigned rec_calls = 0u;
+        bool rec_abi_ok = true;
+
+        unsigned clothing_heat_calls = 0u;
+        unsigned appearance_heat_calls = 0u;
+        unsigned absolve_crimes_calls = 0u;
+        unsigned absolve_rec_calls = 0u;
+        bool absolve_abi_ok = true;
+        unsigned clear_record_calls = 0u;
+        unsigned discard_calls = 0u;
+        unsigned end_response_calls = 0u;
+        unsigned suppress_crime_calls = 0u;
+        int32_t last_suppress_max_sev = -1;
+
+        bool ignore_police = false;
+        bool ignore_everyone = false;
+        bool ignore_law = false;
+        bool ignore_ambient = false;
+        bool suppress_witnesses = false;
+        bool suppress_witness_reports = false;
+        bool suppress_detection = false;
+        bool suppress_reactions = false;
+        bool can_arrest = true;
+
+        int32_t last_escape_ms = -1;
+        unsigned reset_escape_calls = 0u;
+        float last_seen[3] = {0.0f, 0.0f, 0.0f};
+        float last_area_radius = 0.0f;
+        float last_dispatch_delay = 0.0f;
+        bool active_pursuit = false;
+        bool chase_enabled = true;
+        bool search_enabled = true;
+        bool dispatch_cops = true;
+        int32_t dispatch_cops_incident = -1;
+        unsigned insert_loc_calls = 0u;
+        bool insert_loc_abi_ok = true;
+        float inserted_loc[3] = {0.0f, 0.0f, 0.0f};
+        unsigned remove_loc_calls = 0u;
+        uint32_t removed_loc_id = 0u;
+        unsigned escalate_calls = 0u;
+
+        uint32_t jurisdiction = 0x56494345u;
+        bool in_crime_area = true;
+        uint32_t last_trespass_mask = 0u;
+        bool trespassing = true;
+        bool witnesses = true;
+        int32_t threat_state = 3;
+        uint32_t law_flags = 0x00000810u;
+
+        bool bloody = false;
+        bool dirty = false;
+        float dirt_level = 0.25f;
+        float wetness_level = 0.10f;
+        float seeing_range = 65.0f;
+        unsigned fade_zone_calls = 0u;
+        unsigned clear_blood_calls = 0u;
+        unsigned clear_blood_zone_calls = 0u;
+        unsigned apply_blood_calls = 0u;
+        bool apply_blood_abi_ok = true;
+
+        uint32_t equipped_outfit = 0x11223344u;
+        std::array<uint64_t, 2> outfit_items{0x0000000100000010ull, 0x0000000200000020ull};
+        unsigned outfit_col_acquired = 0u;
+        unsigned outfit_col_released = 0u;
+
+        bool los_entity_abi_ok = true;
+        bool los_coord_abi_ok = true;
+        bool ground_z_aligned_ok = true;
+        bool shapetest_aligned_ok = true;
+        vise::NativeHandle last_ray_ignore{};
+        float last_ray_to[3] = {0.0f, 0.0f, 0.0f};
+
+        std::string plate_text = "VICE06";
+        unsigned set_plate_calls = 0u;
+    } world;
+
+    vise::core::NativeRegistry reg;
+
+    struct Helpers {
+        static void ret_handle(vise::core::NativeCallContext& ctx, vise::NativeHandle h) noexcept
+        {
+            ctx.set_return_u64(h.lo, 0u);
+            ctx.set_return_u64(h.hi, 1u);
+        }
+
+        static std::array<float, 3> read_vec3_args(const vise::core::NativeCallContext& ctx,
+                                                   unsigned idx) noexcept
+        {
+            const uint64_t lo = ctx.arg_u64(idx);
+            const uint64_t hi = ctx.arg_u64(idx + 1u);
+            return {
+                std::bit_cast<float>(static_cast<uint32_t>(lo & 0xFFFFFFFFu)),
+                std::bit_cast<float>(static_cast<uint32_t>(lo >> 32u)),
+                std::bit_cast<float>(static_cast<uint32_t>(hi & 0xFFFFFFFFu)),
+            };
+        }
+
+        static void ret_vec3(vise::core::NativeCallContext& ctx, float x, float y, float z) noexcept
+        {
+            const uint64_t lo = static_cast<uint64_t>(std::bit_cast<uint32_t>(x)) |
+                                (static_cast<uint64_t>(std::bit_cast<uint32_t>(y)) << 32u);
+            const uint64_t hi = static_cast<uint64_t>(std::bit_cast<uint32_t>(z));
+            ctx.set_return_u64(lo, 0u);
+            ctx.set_return_u64(hi, 1u);
+        }
+    };
+
+    using namespace vise::natives;
+    using namespace vise::luau::law;
+
+    auto player_ped_id = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        Helpers::ret_handle(ctx, static_cast<const MockLawWorld*>(ud)->player_ped);
+        return VISE_OK;
+    };
+    auto get_wanted = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_i32(static_cast<const MockLawWorld*>(ud)->stars);
+        return VISE_OK;
+    };
+    auto set_wanted = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        w->stars = ctx.arg_i32(2u);
+        w->score = w->stars * 100;
+        return VISE_OK;
+    };
+    auto clear_wanted = [](void* ud, vise::core::NativeCallContext&) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        w->stars = 0;
+        w->score = 0;
+        return VISE_OK;
+    };
+    auto get_max_wanted = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_i32(static_cast<const MockLawWorld*>(ud)->max_stars);
+        return VISE_OK;
+    };
+    auto set_max_wanted = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        static_cast<MockLawWorld*>(ud)->max_stars = ctx.arg_i32(0u);
+        return VISE_OK;
+    };
+    auto get_score = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_i32(static_cast<const MockLawWorld*>(ud)->score);
+        return VISE_OK;
+    };
+    auto set_diff = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        static_cast<MockLawWorld*>(ud)->difficulty = ctx.arg_f32(2u);
+        return VISE_OK;
+    };
+    auto get_inc_id = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_i32(static_cast<const MockLawWorld*>(ud)->incident_id);
+        return VISE_OK;
+    };
+    auto is_inc_active = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_u64(static_cast<const MockLawWorld*>(ud)->incident_active ? 1u : 0u);
+        return VISE_OK;
+    };
+    auto get_evasion = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_i32(static_cast<const MockLawWorld*>(ud)->evasion_state);
+        return VISE_OK;
+    };
+    auto is_spotted = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_u64(static_cast<const MockLawWorld*>(ud)->spotted ? 1u : 0u);
+        return VISE_OK;
+    };
+    auto lost_track = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_u64(static_cast<const MockLawWorld*>(ud)->lost_track ? 1u : 0u);
+        return VISE_OK;
+    };
+    auto time_since_seen = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_f32(static_cast<const MockLawWorld*>(ud)->time_since_seen);
+        return VISE_OK;
+    };
+    auto num_pursuers = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_u64(static_cast<const MockLawWorld*>(ud)->pursuers);
+        return VISE_OK;
+    };
+    auto last_saw_ped = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        Helpers::ret_handle(ctx, static_cast<const MockLawWorld*>(ud)->cop_near);
+        return VISE_OK;
+    };
+    auto search_rad = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_f32(static_cast<const MockLawWorld*>(ud)->search_radius);
+        return VISE_OK;
+    };
+    auto response_rad = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_f32(static_cast<const MockLawWorld*>(ud)->response_radius);
+        return VISE_OK;
+    };
+    auto rec_app = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        ++w->rec_calls;
+        if (ctx.arg_count != 7u || ctx.arg_u64(4u) != 0u)
+            w->rec_abi_ok = false;
+        ctx.set_return_u64(w->rec_appearance);
+        return VISE_OK;
+    };
+    auto rec_id = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        ++w->rec_calls;
+        if (ctx.arg_count != 7u || ctx.arg_u64(4u) != 0u)
+            w->rec_abi_ok = false;
+        ctx.set_return_u64(w->rec_identity);
+        return VISE_OK;
+    };
+    auto rec_veh = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        ++w->rec_calls;
+        if (ctx.arg_count != 7u || ctx.arg_u64(4u) != 0u)
+            w->rec_abi_ok = false;
+        ctx.set_return_u64(w->rec_vehicle);
+        return VISE_OK;
+    };
+    auto cfg_clothing = [](void* ud, vise::core::NativeCallContext&) noexcept -> vise_status_t {
+        ++static_cast<MockLawWorld*>(ud)->clothing_heat_calls;
+        return VISE_OK;
+    };
+    auto apply_app_heat = [](void* ud, vise::core::NativeCallContext&) noexcept -> vise_status_t {
+        ++static_cast<MockLawWorld*>(ud)->appearance_heat_calls;
+        return VISE_OK;
+    };
+    auto abs_crimes = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        ++w->absolve_crimes_calls;
+        if (ctx.arg_count != 5u)
+            w->absolve_abi_ok = false;
+        return VISE_OK;
+    };
+    auto abs_rec = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        ++w->absolve_rec_calls;
+        if (ctx.arg_count != 5u)
+            w->absolve_abi_ok = false;
+        return VISE_OK;
+    };
+    auto clear_rec = [](void* ud, vise::core::NativeCallContext&) noexcept -> vise_status_t {
+        ++static_cast<MockLawWorld*>(ud)->clear_record_calls;
+        return VISE_OK;
+    };
+    auto discard_cr = [](void* ud, vise::core::NativeCallContext&) noexcept -> vise_status_t {
+        ++static_cast<MockLawWorld*>(ud)->discard_calls;
+        return VISE_OK;
+    };
+    auto end_resp = [](void* ud, vise::core::NativeCallContext&) noexcept -> vise_status_t {
+        ++static_cast<MockLawWorld*>(ud)->end_response_calls;
+        return VISE_OK;
+    };
+    auto suppress_cr = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        ++w->suppress_crime_calls;
+        w->last_suppress_max_sev = ctx.arg_i32(3u);
+        return VISE_OK;
+    };
+    auto set_ign_pol = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        static_cast<MockLawWorld*>(ud)->ignore_police = (ctx.arg_u64(2u) != 0u);
+        return VISE_OK;
+    };
+    auto set_ign_ev = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        static_cast<MockLawWorld*>(ud)->ignore_everyone = (ctx.arg_u64(2u) != 0u);
+        return VISE_OK;
+    };
+    auto set_ign_law = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        static_cast<MockLawWorld*>(ud)->ignore_law = (ctx.arg_u64(2u) != 0u);
+        return VISE_OK;
+    };
+    auto set_ign_amb = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        static_cast<MockLawWorld*>(ud)->ignore_ambient = (ctx.arg_u64(2u) != 0u);
+        return VISE_OK;
+    };
+    auto sup_wit = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        static_cast<MockLawWorld*>(ud)->suppress_witnesses = (ctx.arg_u64(2u) != 0u);
+        return VISE_OK;
+    };
+    auto sup_wit_rep = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        static_cast<MockLawWorld*>(ud)->suppress_witness_reports = (ctx.arg_u64(2u) != 0u);
+        return VISE_OK;
+    };
+    auto sup_det = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        static_cast<MockLawWorld*>(ud)->suppress_detection = (ctx.arg_u64(2u) != 0u);
+        return VISE_OK;
+    };
+    auto sup_react = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        static_cast<MockLawWorld*>(ud)->suppress_reactions = (ctx.arg_u64(2u) != 0u);
+        return VISE_OK;
+    };
+    auto set_can_arrest = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        static_cast<MockLawWorld*>(ud)->can_arrest = (ctx.arg_u64(2u) != 0u);
+        return VISE_OK;
+    };
+    auto set_esc = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        static_cast<MockLawWorld*>(ud)->last_escape_ms = ctx.arg_i32(1u);
+        return VISE_OK;
+    };
+    auto reset_esc = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ++static_cast<MockLawWorld*>(ud)->reset_escape_calls;
+        ctx.set_return_i32(1);
+        return VISE_OK;
+    };
+    auto set_last_seen = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        const auto v = Helpers::read_vec3_args(ctx, 1u);
+        w->last_seen[0] = v[0];
+        w->last_seen[1] = v[1];
+        w->last_seen[2] = v[2];
+        return VISE_OK;
+    };
+    auto set_area_rad = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        static_cast<MockLawWorld*>(ud)->last_area_radius = ctx.arg_f32(1u);
+        return VISE_OK;
+    };
+    auto set_disp_delay = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        static_cast<MockLawWorld*>(ud)->last_dispatch_delay = ctx.arg_f32(1u);
+        return VISE_OK;
+    };
+    auto set_act_purs = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        static_cast<MockLawWorld*>(ud)->active_pursuit = (ctx.arg_u64(1u) != 0u);
+        return VISE_OK;
+    };
+    auto set_chase = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        static_cast<MockLawWorld*>(ud)->chase_enabled = (ctx.arg_u64(1u) != 0u);
+        return VISE_OK;
+    };
+    auto set_search = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        static_cast<MockLawWorld*>(ud)->search_enabled = (ctx.arg_u64(1u) != 0u);
+        return VISE_OK;
+    };
+    auto set_disp_cops = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        w->dispatch_cops_incident = ctx.arg_i32(0u);
+        w->dispatch_cops = (ctx.arg_u64(1u) != 0u);
+        return VISE_OK;
+    };
+    auto insert_loc = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        ++w->insert_loc_calls;
+        const auto* desc = reinterpret_cast<const IncidentLocationDesc*>(
+            static_cast<uintptr_t>(ctx.arg_u64(1u)));
+        if (ctx.arg_count != 2u || desc == nullptr || !is_aligned_16(desc)) {
+            w->insert_loc_abi_ok = false;
+            ctx.set_return_u64(0u);
+            return VISE_OK;
+        }
+        for (const uint64_t r : desc->reserved) {
+            if (r != 0u)
+                w->insert_loc_abi_ok = false;
+        }
+        w->inserted_loc[0] = desc->x;
+        w->inserted_loc[1] = desc->y;
+        w->inserted_loc[2] = desc->z;
+        ctx.set_return_u64(9001u);
+        return VISE_OK;
+    };
+    auto remove_loc = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        ++w->remove_loc_calls;
+        w->removed_loc_id = static_cast<uint32_t>(ctx.arg_u64(1u));
+        ctx.set_return_u64(1u);
+        return VISE_OK;
+    };
+    auto escalate = [](void* ud, vise::core::NativeCallContext&) noexcept -> vise_status_t {
+        ++static_cast<MockLawWorld*>(ud)->escalate_calls;
+        return VISE_OK;
+    };
+    auto get_juris = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_u64(static_cast<const MockLawWorld*>(ud)->jurisdiction);
+        return VISE_OK;
+    };
+    auto in_crime = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_u64(static_cast<const MockLawWorld*>(ud)->in_crime_area ? 1u : 0u);
+        return VISE_OK;
+    };
+    auto is_tresp = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        w->last_trespass_mask = static_cast<uint32_t>(ctx.arg_u64(2u));
+        ctx.set_return_u64((w->trespassing && (w->last_trespass_mask & 7u) != 0u) ? 1u : 0u);
+        return VISE_OK;
+    };
+    auto wit_active = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_u64(static_cast<const MockLawWorld*>(ud)->witnesses ? 1u : 0u);
+        return VISE_OK;
+    };
+    auto threat = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_i32(static_cast<const MockLawWorld*>(ud)->threat_state);
+        return VISE_OK;
+    };
+    auto get_flags = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_u64(1u, 0u);
+        ctx.set_return_u64(static_cast<const MockLawWorld*>(ud)->law_flags, 1u);
+        return VISE_OK;
+    };
+
+    auto pool_snap = [](void*, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_i32(4);
+        return VISE_OK;
+    };
+    auto pool_snap_at = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        const auto* w = static_cast<const MockLawWorld*>(ud);
+        switch (ctx.arg_i32(1u)) {
+        case 0: Helpers::ret_handle(ctx, w->civ_near); break;
+        case 1: Helpers::ret_handle(ctx, w->cop_mid); break;
+        case 2: Helpers::ret_handle(ctx, w->cop_far); break;
+        case 3: Helpers::ret_handle(ctx, w->cop_near); break;
+        default: Helpers::ret_handle(ctx, vise::NativeHandle{}); break;
+        }
+        return VISE_OK;
+    };
+    auto is_cop = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        const auto* w = static_cast<const MockLawWorld*>(ud);
+        const uint64_t lo = ctx.arg_u64(0u);
+        const bool cop = (lo == w->cop_near.lo || lo == w->cop_mid.lo || lo == w->cop_far.lo);
+        ctx.set_return_u64(cop ? 1u : 0u);
+        return VISE_OK;
+    };
+    auto get_coords = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        const auto* w = static_cast<const MockLawWorld*>(ud);
+        const uint64_t lo = ctx.arg_u64(0u);
+        if (lo == w->cop_near.lo)
+            Helpers::ret_vec3(ctx, 3.0f, 4.0f, 0.0f); // dist = 5
+        else if (lo == w->cop_mid.lo)
+            Helpers::ret_vec3(ctx, 10.0f, 0.0f, 0.0f); // dist = 10
+        else if (lo == w->cop_far.lo)
+            Helpers::ret_vec3(ctx, 80.0f, 0.0f, 0.0f); // dist = 80 (outside 25)
+        else
+            Helpers::ret_vec3(ctx, 1.0f, 0.0f, 0.0f); // civ at dist = 1
+        return VISE_OK;
+    };
+
+    auto is_bloody = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_u64(static_cast<const MockLawWorld*>(ud)->bloody ? 1u : 0u);
+        return VISE_OK;
+    };
+    auto is_dirty = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_u64(static_cast<const MockLawWorld*>(ud)->dirty ? 1u : 0u);
+        return VISE_OK;
+    };
+    auto fade_zone = [](void* ud, vise::core::NativeCallContext&) noexcept -> vise_status_t {
+        ++static_cast<MockLawWorld*>(ud)->fade_zone_calls;
+        return VISE_OK;
+    };
+    auto clr_blood = [](void* ud, vise::core::NativeCallContext&) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        ++w->clear_blood_calls;
+        w->bloody = false;
+        return VISE_OK;
+    };
+    auto clr_blood_zone = [](void* ud, vise::core::NativeCallContext&) noexcept -> vise_status_t {
+        ++static_cast<MockLawWorld*>(ud)->clear_blood_zone_calls;
+        return VISE_OK;
+    };
+    auto apply_blood = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        ++w->apply_blood_calls;
+        if (ctx.arg_count != 6u)
+            w->apply_blood_abi_ok = false;
+        w->bloody = true;
+        return VISE_OK;
+    };
+    auto get_dirt = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_f32(static_cast<const MockLawWorld*>(ud)->dirt_level);
+        return VISE_OK;
+    };
+    auto set_dirt = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        w->dirt_level = ctx.arg_f32(2u);
+        w->dirty = w->dirt_level > 0.0f;
+        return VISE_OK;
+    };
+    auto get_wet = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_f32(static_cast<const MockLawWorld*>(ud)->wetness_level);
+        return VISE_OK;
+    };
+    auto set_wet = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        static_cast<MockLawWorld*>(ud)->wetness_level = ctx.arg_f32(2u);
+        return VISE_OK;
+    };
+    auto get_seeing = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_f32(static_cast<const MockLawWorld*>(ud)->seeing_range);
+        return VISE_OK;
+    };
+    auto get_outfit = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_u64(static_cast<const MockLawWorld*>(ud)->equipped_outfit);
+        return VISE_OK;
+    };
+    auto req_col = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ++static_cast<MockLawWorld*>(ud)->outfit_col_acquired;
+        ctx.set_return_u64(17u);
+        return VISE_OK;
+    };
+    auto copy_col = [](void*, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_u64(1u);
+        return VISE_OK;
+    };
+    auto rel_col = [](void* ud, vise::core::NativeCallContext&) noexcept -> vise_status_t {
+        ++static_cast<MockLawWorld*>(ud)->outfit_col_released;
+        return VISE_OK;
+    };
+    auto col_item = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        const auto* w = static_cast<const MockLawWorld*>(ud);
+        const int32_t idx = ctx.arg_i32(1u);
+        if (idx >= 0 && static_cast<std::size_t>(idx) < w->outfit_items.size())
+            ctx.set_return_u64(w->outfit_items[static_cast<std::size_t>(idx)]);
+        else
+            ctx.set_return_u64(0u);
+        return VISE_OK;
+    };
+
+    auto los_ent = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        if (ctx.arg_count != 6u)
+            w->los_entity_abi_ok = false;
+        ctx.set_return_u64(1u);
+        return VISE_OK;
+    };
+    auto los_coord = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        if (ctx.arg_count != 6u)
+            w->los_coord_abi_ok = false;
+        ctx.set_return_u64(1u);
+        return VISE_OK;
+    };
+    auto ground_z = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        auto* out_z = reinterpret_cast<float*>(static_cast<uintptr_t>(ctx.arg_u64(2u)));
+        auto* out_n =
+            reinterpret_cast<vise::game::AlignedVec3*>(static_cast<uintptr_t>(ctx.arg_u64(3u)));
+        if (!out_z || !out_n || !is_aligned_16(out_n)) {
+            w->ground_z_aligned_ok = false;
+            ctx.set_return_u64(0u);
+            return VISE_OK;
+        }
+        *out_z = 42.5f;
+        *out_n = vise::game::AlignedVec3::from_vec3({0.0f, 0.0f, 1.0f});
+        ctx.set_return_u64(1u);
+        return VISE_OK;
+    };
+    auto start_shape = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        const auto to = Helpers::read_vec3_args(ctx, 2u);
+        w->last_ray_to[0] = to[0];
+        w->last_ray_to[1] = to[1];
+        w->last_ray_to[2] = to[2];
+        w->last_ray_ignore = vise::NativeHandle{ctx.arg_u64(5u), ctx.arg_u64(6u)};
+        ctx.set_return_i32(55);
+        return VISE_OK;
+    };
+    auto shape_res_mat = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        auto* hit = reinterpret_cast<int32_t*>(static_cast<uintptr_t>(ctx.arg_u64(1u)));
+        auto* coords =
+            reinterpret_cast<vise::game::AlignedVec3*>(static_cast<uintptr_t>(ctx.arg_u64(2u)));
+        auto* normal =
+            reinterpret_cast<vise::game::AlignedVec3*>(static_cast<uintptr_t>(ctx.arg_u64(3u)));
+        auto* mat = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(ctx.arg_u64(4u)));
+        auto* ent = reinterpret_cast<vise::NativeHandle*>(static_cast<uintptr_t>(ctx.arg_u64(5u)));
+        if (!hit || !coords || !normal || !mat || !ent ||
+            !is_aligned_16(coords) || !is_aligned_16(normal)) {
+            w->shapetest_aligned_ok = false;
+            ctx.set_return_u64(0u);
+            return VISE_OK;
+        }
+        *hit = 1;
+        *coords = vise::game::AlignedVec3::from_vec3({12.0f, 34.0f, 5.5f});
+        *normal = vise::game::AlignedVec3::from_vec3({0.0f, -1.0f, 0.0f});
+        *mat = 0xCAFEBABEu;
+        *ent = w->hit_ent;
+        ctx.set_return_u64(2u);
+        return VISE_OK;
+    };
+    auto cam_coord = [](void*, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        Helpers::ret_vec3(ctx, 1.0f, 2.0f, 3.0f);
+        return VISE_OK;
+    };
+    auto cam_rot = [](void*, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        Helpers::ret_vec3(ctx, 0.0f, 0.0f, 0.0f);
+        return VISE_OK;
+    };
+    auto get_plate = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        const auto* w = static_cast<const MockLawWorld*>(ud);
+        auto* out = reinterpret_cast<char*>(static_cast<uintptr_t>(ctx.arg_u64(2u)));
+        const int32_t cap = ctx.arg_i32(3u);
+        if (!out || cap <= static_cast<int32_t>(w->plate_text.size())) {
+            ctx.set_return_i32(0);
+            return VISE_OK;
+        }
+        std::memcpy(out, w->plate_text.data(), w->plate_text.size() + 1u);
+        ctx.set_return_i32(static_cast<int32_t>(w->plate_text.size()));
+        return VISE_OK;
+    };
+    auto set_plate = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockLawWorld*>(ud);
+        ++w->set_plate_calls;
+        const auto* text = reinterpret_cast<const char*>(static_cast<uintptr_t>(ctx.arg_u64(2u)));
+        if (!text || !is_valid_plate_text(text)) {
+            ctx.set_return_u64(0u);
+            return VISE_OK;
+        }
+        w->plate_text = text;
+        ctx.set_return_u64(1u);
+        return VISE_OK;
+    };
+
+    CHECK(reg.register_native(PLAYER::PLAYER_PED_ID, player_ped_id, &world) == VISE_OK);
+    CHECK(reg.register_native(PLAYER::GET_PLAYER_WANTED_LEVEL, get_wanted, &world) == VISE_OK);
+    CHECK(reg.register_native(PLAYER::SET_PLAYER_WANTED_LEVEL, set_wanted, &world) == VISE_OK);
+    CHECK(reg.register_native(PLAYER::CLEAR_PLAYER_WANTED_LEVEL, clear_wanted, &world) == VISE_OK);
+    CHECK(reg.register_native(PLAYER::GET_MAX_WANTED_LEVEL, get_max_wanted, &world) == VISE_OK);
+    CHECK(reg.register_native(PLAYER::SET_MAX_WANTED_LEVEL, set_max_wanted, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::GET_WANTED_SCORE, get_score, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_SET_WANTED_LEVEL_DIFFICULTY_FOR_PED, set_diff, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_GET_WANTED_INCIDENT_FOR_PED, get_inc_id, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::IS_LAW_INCIDENT_ACTIVE, is_inc_active, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_GET_EVASION_STATE_FOR_PED, get_evasion, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_GET_IS_PED_SPOTTED_BY_LAW, is_spotted, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_HAS_LAW_LOST_TRACK_OF_PED, lost_track, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_GET_TIME_SINCE_LAST_SEEN_BY_LAW, time_since_seen, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_GET_NUM_LAW_PURSUERS, num_pursuers, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_GET_LAW_PED_THAT_LAST_SAW_PED, last_saw_ped, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_GET_WANTED_INCIDENT_SEARCH_RADIUS, search_rad, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_GET_WANTED_INCIDENT_RADIUS, response_rad, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_GET_RECOGNITION_STATE_FOR_PED_APPEARANCE, rec_app, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_GET_RECOGNITION_STATE_FOR_PED_IDENTITY, rec_id, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_GET_RECOGNITION_STATE_FOR_PED_VEHICLE, rec_veh, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_CONFIGURE_CLOTHING_HEAT, cfg_clothing, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_APPLY_APPEARANCE_HEAT, apply_app_heat, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_ABSOLVE_PED_CRIMES, abs_crimes, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_ABSOLVE_PED_RECOGNITION, abs_rec, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_CLEAR_CRIME_RECORD_FOR_PED, clear_rec, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_DISCARD_CRIMES_OF_PED, discard_cr, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_END_LAW_RESPONSE_FOR_PED, end_resp, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::SUPPRESS_CRIME_THIS_FRAME, suppress_cr, &world) == VISE_OK);
+    CHECK(reg.register_native(PLAYER::SET_POLICE_IGNORE_PLAYER, set_ign_pol, &world) == VISE_OK);
+    CHECK(reg.register_native(PLAYER::SET_EVERYONE_IGNORE_PLAYER, set_ign_ev, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_SET_LAW_IGNORE_PED, set_ign_law, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_SET_AMBIENT_LAW_IGNORE_PED, set_ign_amb, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_SUPPRESS_WITNESSES_FOR_PED, sup_wit, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_SUPPRESS_WITNESS_REPORTS_FOR_PED, sup_wit_rep, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_SUPPRESS_LAW_DETECTION_FOR_PED, sup_det, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_SUPPRESS_LAW_REACTIONS_TO_PED, sup_react, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_SET_CAN_LAW_ARREST_PED, set_can_arrest, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_SET_WANTED_ESCAPE_TIME, set_esc, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_RESET_WANTED_ESCAPE_TIME, reset_esc, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_SET_INCIDENT_LAST_SEEN_COORDS, set_last_seen, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_SET_WANTED_AREA_RADIUS, set_area_rad, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_SET_CRIME_INCIDENT_DISPATCH_DELAY, set_disp_delay, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_SET_WANTED_ACTIVE_PURSUIT, set_act_purs, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_SET_WANTED_CHASE_ENABLED, set_chase, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_SET_WANTED_DISPATCH_SEARCH_ENABLED, set_search, &world) == VISE_OK);
+    CHECK(reg.register_native(PLAYER::SET_DISPATCH_COPS_FOR_PLAYER, set_disp_cops, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_INSERT_INCIDENT_LOCATION, insert_loc, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_REMOVE_INCIDENT_LOCATION, remove_loc, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_ESCALATE_INCIDENT_RESPONSE, escalate, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_GET_JURISDICTION_OF_PED, get_juris, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_IS_ENTITY_IN_ANY_CRIME_AREA_OF_FACTION_TYPE, in_crime, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_IS_TRESPASSING_IN_ANY_AREA, is_tresp, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::ARE_WITNESSES_ACTIVE, wit_active, &world) == VISE_OK);
+    CHECK(reg.register_native(LAW::_GET_THREAT_STATE_OF_PED, threat, &world) == VISE_OK);
+    CHECK(reg.register_native(kViseLawGetPedFlags, get_flags, &world) == VISE_OK);
+    CHECK(reg.register_native(kVisePoolSnapshot, pool_snap, &world) == VISE_OK);
+    CHECK(reg.register_native(kVisePoolSnapshotAt, pool_snap_at, &world) == VISE_OK);
+    CHECK(reg.register_native(PED::_IS_PED_A_COP, is_cop, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::GET_ENTITY_COORDS, get_coords, &world) == VISE_OK);
+    CHECK(reg.register_native(PED::_IS_BLOODY, is_bloody, &world) == VISE_OK);
+    CHECK(reg.register_native(PED::_IS_DIRTY, is_dirty, &world) == VISE_OK);
+    CHECK(reg.register_native(PED::_FADE_PED_DAMAGE_BY_ZONE, fade_zone, &world) == VISE_OK);
+    CHECK(reg.register_native(PED::CLEAR_PED_BLOOD_DAMAGE, clr_blood, &world) == VISE_OK);
+    CHECK(reg.register_native(PED::CLEAR_PED_BLOOD_DAMAGE_BY_ZONE, clr_blood_zone, &world) == VISE_OK);
+    CHECK(reg.register_native(PED::APPLY_PED_BLOOD_DAMAGE_BY_ZONE, apply_blood, &world) == VISE_OK);
+    CHECK(reg.register_native(PED::_GET_PED_DIRT_LEVEL, get_dirt, &world) == VISE_OK);
+    CHECK(reg.register_native(PED::_SET_OUTFIT_DIRT_LEVEL, set_dirt, &world) == VISE_OK);
+    CHECK(reg.register_native(PED::_GET_PED_WETNESS_LEVEL, get_wet, &world) == VISE_OK);
+    CHECK(reg.register_native(PED::_SET_OUTFIT_WETNESS_LEVEL, set_wet, &world) == VISE_OK);
+    CHECK(reg.register_native(PED::_GET_PED_SEEING_RANGE, get_seeing, &world) == VISE_OK);
+    CHECK(reg.register_native(PED::_GET_EQUIPPED_OUTFIT_FOR_PED, get_outfit, &world) == VISE_OK);
+    CHECK(reg.register_native(MISC::_REQUEST_OUTFIT_COLLECTION, req_col, &world) == VISE_OK);
+    CHECK(reg.register_native(MISC::_COPY_PED_OUTFIT_TO_COLLECTION, copy_col, &world) == VISE_OK);
+    CHECK(reg.register_native(MISC::_RELEASE_OUTFIT_COLLECTION, rel_col, &world) == VISE_OK);
+    CHECK(reg.register_native(kViseGetOutfitCollectionItem, col_item, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY, los_ent, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::HAS_ENTITY_CLEAR_LOS_TO_COORD, los_coord, &world) == VISE_OK);
+    CHECK(reg.register_native(MISC::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD, ground_z, &world) == VISE_OK);
+    CHECK(reg.register_native(SHAPETEST::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE, start_shape, &world) == VISE_OK);
+    CHECK(reg.register_native(SHAPETEST::GET_SHAPE_TEST_RESULT_INCLUDING_MATERIAL, shape_res_mat, &world) == VISE_OK);
+    CHECK(reg.register_native(CAMERA::GET_GAMEPLAY_CAM_COORD, cam_coord, &world) == VISE_OK);
+    CHECK(reg.register_native(CAMERA::GET_GAMEPLAY_CAM_ROT, cam_rot, &world) == VISE_OK);
+    CHECK(reg.register_native(kViseGetVehiclePlateText, get_plate, &world) == VISE_OK);
+    CHECK(reg.register_native(kViseSetVehiclePlateText, set_plate, &world) == VISE_OK);
+
+    TempDir dir("law-ped-raycast");
+    CHECK(!dir.path.empty());
+
+    // Listener script subscribes to cross-mod wanted_changed & bloody_changed events.
+    CHECK(dir.write("a_listener.luau", R"(
+        assert(vise.law.DISPATCH_TYPE.POLICE_AUTOMOBILE == 1)
+        assert(vise.law.DISPATCH_TYPE.POLICE_PLANE == 13)
+        local ok_mut = pcall(function()
+            (vise.law.DISPATCH_TYPE :: any).POLICE_AUTOMOBILE = 99
+        end)
+        assert(ok_mut == false)
+
+        -- Calling native-backed law helpers outside tick must fail safely without invoking natives.
+        assert(vise.law.stars() == 0)
+        assert(vise.law.set_stars(5) == false)
+        assert(vise.ped.is_bloody() == false)
+        assert(vise.raycast.has_los(
+            string.char(201,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0),
+            string.char(202,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0)
+        ) == false)
+
+        vise.events.on("vise.law.wanted_changed", function(ev)
+            if ev.from == 0 and ev.to == 3 and ev.score == 300 and ev.incident_id == 77 then
+                vise.log("ev_wanted_0_to_3")
+            end
+        end)
+        vise.events.on("vise.law.bloody_changed", function(ev)
+            if ev.previous == false and ev.bloody == true then
+                vise.log("ev_bloody_true")
+            end
+        end)
+    )"));
+
+    CHECK(dir.write("b_driver.luau", R"(
+        local VEH = string.char(45,1,0,0,0,0,0,0, 0,0,0,0,0,0,0,0) -- 301
+        local COP_NEAR = string.char(201,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0)
+        local COP_MID = string.char(202,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0)
+        local HIT_ENT = string.char(145,1,0,0,0,0,0,0, 0,0,0,0,0,0,0,0) -- 401
+        local step = 0
+
+        vise.on_tick(function()
+            step += 1
+            if step == 1 then
+                -- Baseline tick: stars=0, bloody=false so poll_law_state_locked records baseline.
+                assert(vise.law.stars() == 0)
+                assert(vise.ped.is_bloody() == false)
+                assert(vise.law.max_stars() == 6)
+                assert(vise.law.set_max_stars(5) == true)
+                assert(vise.law.max_stars() == 5)
+                assert(vise.law.set_max_stars(6) == true)
+
+                assert(vise.law.set_difficulty(0.75) == true)
+                assert(vise.law.set_difficulty(2.5) == false)
+
+                local inc = vise.law.incident()
+                assert(inc.id == 77 and inc.active == true and inc.evasion_state == 2)
+                assert(inc.spotted == true and inc.lost_track == false)
+                assert(math.abs(inc.time_since_last_seen - 1.25) < 1e-3)
+                assert(inc.pursuers == 4 and inc.last_saw_ped == COP_NEAR)
+                assert(math.abs(inc.search_radius - 120.0) < 1e-3)
+                assert(math.abs(inc.response_radius - 250.0) < 1e-3)
+
+                local rec = vise.law.recognition()
+                assert(rec.appearance == 3 and rec.appearance_recognized == true)
+                assert(rec.identity == 1 and rec.identity_recognized == false)
+                assert(rec.vehicle == 3 and rec.vehicle_recognized == true)
+
+                assert(vise.law.configure_clothing_heat(1, 2, true) == true)
+                assert(vise.law.apply_appearance_heat(1, 2, false) == true)
+                assert(vise.law.absolve_crimes() == true)
+                assert(vise.law.absolve_recognition() == true)
+                assert(vise.law.clear_crime_record(true) == true)
+                assert(vise.law.discard_crimes() == true)
+                assert(vise.law.end_response() == true)
+                assert(vise.law.suppress_crime_this_frame(6) == true)
+                assert(vise.law.suppress_crime_this_frame(99) == false)
+
+                assert(vise.law.set_ignore({
+                    police = true,
+                    everyone = true,
+                    law = true,
+                    ambient = true,
+                    witnesses = true,
+                    witness_reports = true,
+                    detection = true,
+                    reactions = true,
+                    arrest = true,
+                }) == true)
+
+                assert(vise.law.set_escape_time(77, 12.5) == true)
+                assert(vise.law.reset_escape_time(77) == true)
+                assert(vise.law.set_last_seen(77, 10, 20, 30) == true)
+                assert(vise.law.set_area_radius(77, 180.0) == true)
+                assert(vise.law.set_dispatch_delay(77, 4.5) == true)
+                assert(vise.law.set_active_pursuit(77, true) == true)
+                assert(vise.law.set_chase_enabled(77, false) == true)
+                assert(vise.law.set_search_enabled(77, false) == true)
+                assert(vise.law.set_dispatch_cops(77, false) == true)
+
+                local loc_id = vise.law.insert_location(77, 100.0, 200.0, 15.0)
+                assert(loc_id == 9001)
+                assert(vise.law.remove_location(77, loc_id) == true)
+                assert(vise.law.escalate(77) == true)
+
+                assert(vise.law.jurisdiction() == 0x56494345)
+                assert(vise.law.is_in_crime_area() == true)
+                assert(vise.law.is_trespassing() == true)
+                assert(vise.law.witnesses_active() == true)
+                assert(vise.law.threat_state() == 3)
+                assert(vise.law.flags() == 0x00000810)
+
+                local cops = vise.law.get_cops_in_radius(0, 0, 0, 25)
+                assert(#cops == 2 and cops[1] == COP_NEAR and cops[2] == COP_MID)
+
+                -- Ped blood/dirt/wetness/perception/outfit
+                assert(vise.ped.fade_damage_zone(2, 0.5) == true)
+                assert(vise.ped.clear_blood_zone(2) == true)
+                assert(math.abs(vise.ped.dirt_level() - 0.25) < 1e-3)
+                assert(vise.ped.set_dirt_level(0.8) == true)
+                assert(vise.ped.is_dirty() == true)
+                assert(math.abs(vise.ped.wetness_level() - 0.10) < 1e-3)
+                assert(vise.ped.set_wetness_level(0.6) == true)
+                assert(math.abs(vise.ped.seeing_range() - 65.0) < 1e-3)
+                assert(vise.ped.is_cop(COP_NEAR) == true)
+                assert(vise.ped.is_cop() == false)
+
+                local fp1 = vise.ped.outfit_fingerprint()
+                assert(type(fp1) == "string" and #fp1 == 18 and string.sub(fp1, 1, 2) == "0x")
+
+                -- Raycast
+                assert(vise.raycast.has_los(COP_NEAR, COP_MID) == true)
+                assert(vise.raycast.has_los_to_coord(COP_NEAR, 5, 6, 7) == true)
+                local found, gz, nx, ny, nz = vise.raycast.ground_z(10, 20, 100)
+                assert(found == true and math.abs(gz - 42.5) < 1e-3 and math.abs(nz - 1.0) < 1e-3)
+                assert(math.abs(nx) < 1e-3 and math.abs(ny) < 1e-3)
+
+                local hit = vise.raycast.probe(0, 0, 1, 10, 20, 1)
+                assert(hit.hit == true and hit.entity == HIT_ENT and hit.material == 0xCAFEBABE)
+                assert(math.abs(hit.coords.x - 12.0) < 1e-3 and math.abs(hit.normal.y - (-1.0)) < 1e-3)
+
+                local cam_hit = vise.raycast.from_camera(50.0)
+                assert(cam_hit.hit == true and cam_hit.entity == HIT_ENT)
+
+                -- Vehicle plates
+                assert(vise.vehicle.get_plate(VEH) == "VICE06")
+                assert(vise.vehicle.set_plate(VEH, "LAW 99") == true)
+                assert(vise.vehicle.get_plate(VEH) == "LAW 99")
+                assert(vise.vehicle.set_plate(VEH, "TOO_LONG_9") == false)
+
+                -- Trigger state transitions for the next tick's poll_law_state_locked()
+                assert(vise.law.set_stars(3) == true)
+                assert(vise.law.score() == 300)
+                assert(vise.ped.apply_blood_zone(0.9) == true)
+                assert(vise.ped.is_bloody() == true)
+                vise.log("driver_step1_ok")
+            elseif step == 2 then
+                assert(vise.law.clear() == true)
+                assert(vise.law.stars() == 0)
+                assert(vise.ped.clear_blood() == true)
+                assert(vise.ped.is_bloody() == false)
+                vise.log("driver_step2_ok")
+            end
+        end)
+    )"));
+
+    Host host;
+    host.core.set_native_registry(&reg);
+    CHECK(host.start());
+    CHECK(host.watch(dir.path) == VISE_OK);
+    // Initial directory snapshot + tick 1 + tick 2.
+    CHECK(host.core.dispatch(0.0) == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+
+    CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0 &&
+          host.logs.event_failures == 0);
+
+    bool saw_step1 = false;
+    bool saw_step2 = false;
+    bool saw_ev_wanted = false;
+    bool saw_ev_bloody = false;
+    for (const auto& msg : host.logs.infos) {
+        if (msg == "driver_step1_ok") saw_step1 = true;
+        if (msg == "driver_step2_ok") saw_step2 = true;
+        if (msg == "ev_wanted_0_to_3") saw_ev_wanted = true;
+        if (msg == "ev_bloody_true") saw_ev_bloody = true;
+    }
+    CHECK(saw_step1 && saw_step2 && saw_ev_wanted && saw_ev_bloody);
+
+    // Binary ABI assertions recorded inside mock natives.
+    CHECK(world.rec_calls == 3u && world.rec_abi_ok);
+    CHECK(world.absolve_crimes_calls == 1u && world.absolve_rec_calls == 1u && world.absolve_abi_ok);
+    CHECK(world.clothing_heat_calls == 1u && world.appearance_heat_calls == 1u);
+    CHECK(world.clear_record_calls == 1u && world.discard_calls == 1u && world.end_response_calls == 1u);
+    CHECK(world.suppress_crime_calls == 1u && world.last_suppress_max_sev == 6);
+    CHECK(world.ignore_police && world.ignore_everyone && world.ignore_law && world.ignore_ambient);
+    CHECK(world.suppress_witnesses && world.suppress_witness_reports &&
+          world.suppress_detection && world.suppress_reactions);
+    CHECK(!world.can_arrest); // arrest=true -> _SET_CAN_LAW_ARREST_PED(ped, false)
+    CHECK(world.last_escape_ms == 12500 && world.reset_escape_calls == 1u);
+    CHECK(std::fabs(world.last_seen[0] - 10.0f) < 1e-3f &&
+          std::fabs(world.last_seen[1] - 20.0f) < 1e-3f &&
+          std::fabs(world.last_seen[2] - 30.0f) < 1e-3f);
+    CHECK(std::fabs(world.last_area_radius - 180.0f) < 1e-3f);
+    CHECK(std::fabs(world.last_dispatch_delay - 4.5f) < 1e-3f);
+    CHECK(world.active_pursuit && !world.chase_enabled && !world.search_enabled);
+    CHECK(!world.dispatch_cops && world.dispatch_cops_incident == 77);
+    CHECK(world.insert_loc_calls == 1u && world.insert_loc_abi_ok);
+    CHECK(std::fabs(world.inserted_loc[0] - 100.0f) < 1e-3f &&
+          std::fabs(world.inserted_loc[1] - 200.0f) < 1e-3f &&
+          std::fabs(world.inserted_loc[2] - 15.0f) < 1e-3f);
+    CHECK(world.remove_loc_calls == 1u && world.removed_loc_id == 9001u);
+    CHECK(world.escalate_calls == 1u);
+    CHECK(world.last_trespass_mask == 7u);
+    CHECK(world.fade_zone_calls == 1u && world.clear_blood_calls == 1u &&
+          world.clear_blood_zone_calls == 1u && world.apply_blood_calls == 1u &&
+          world.apply_blood_abi_ok);
+    CHECK(world.outfit_col_acquired == 1u && world.outfit_col_released == 1u);
+    CHECK(world.los_entity_abi_ok && world.los_coord_abi_ok);
+    CHECK(world.ground_z_aligned_ok && world.shapetest_aligned_ok);
+    CHECK(world.last_ray_ignore.lo == world.player_ped.lo &&
+          world.last_ray_ignore.hi == world.player_ped.hi);
+    CHECK(world.set_plate_calls == 1u && world.plate_text == "LAW 99");
+
+    host.plugin.stop();
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -23771,6 +24713,8 @@ int main(int argc, char** argv)
         return physics_tests() ? 0 : 1;
     if (scenario == "radio_display")
         return radio_display_tests() ? 0 : 1;
+    if (scenario == "law_ped_raycast")
+        return law_ped_raycast_tests() ? 0 : 1;
     std::fputs(
         "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, packages, unload, audio_opus, audio_spatial, audio_engine, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, script_basics, hot_reload, exports, game_ui_map, v070, anim, vehicle_addons, weapon_catalog, modshop_and_durability, timecycle_weapon_tuning, story_script, or vehicle_boot_and_audio\n",
         stderr);

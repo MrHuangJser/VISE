@@ -59,6 +59,7 @@ add_library(vise_luau_plugin SHARED
     src/storage.cpp
     src/input_keys.cpp
     src/input_pad.cpp
+    src/law_runtime.cpp
     src/linux_evdev_input.cpp
 )
 target_compile_features(vise_luau_plugin PRIVATE cxx_std_20)
@@ -221,7 +222,7 @@ constexpr auto luau_fixtures_dir = u8R"vise(@PROJECT_SOURCE_DIR@/plugins/luau/te
         target_compile_options(vise_luau_ecosystem_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 
-    foreach(_eco_scenario IN ITEMS unit story events storage png_export input linux_evdev_input diagnostics showcases timers_hashes require_and_config module_reload settings_callbacks gameui_cleanup gameui_pages gameui_ownership gameui_demo gameui_choices menu_owners menu_bridge_and_libs list_menu_helpers directory_watch unload audio_opus audio_spatial audio_engine game_ui_map_points game_ui_labels error_messages phone_canvas phone_contacts phone_home_apps phone_call_screen ui_kit gameui_atlas modder_dx game_ui_map script_basics hot_reload hotreload_state exports services debug_draw v070 anim vehicle_addons weapon_catalog modshop_and_durability timecycle_weapon_tuning story_script vehicle_boot_and_audio physics radio_display packages)
+    foreach(_eco_scenario IN ITEMS unit story events storage png_export input linux_evdev_input diagnostics showcases timers_hashes require_and_config module_reload settings_callbacks gameui_cleanup gameui_pages gameui_ownership gameui_demo gameui_choices menu_owners menu_bridge_and_libs list_menu_helpers directory_watch unload audio_opus audio_spatial audio_engine game_ui_map_points game_ui_labels error_messages phone_canvas phone_contacts phone_home_apps phone_call_screen ui_kit gameui_atlas modder_dx game_ui_map script_basics hot_reload hotreload_state exports services debug_draw v070 anim vehicle_addons weapon_catalog modshop_and_durability timecycle_weapon_tuning story_script vehicle_boot_and_audio physics law_ped_raycast radio_display packages)
         add_test(
             NAME vise.offline.luau_ecosystem_${_eco_scenario}
             COMMAND vise_luau_ecosystem_tests ${_eco_scenario}
@@ -279,6 +280,23 @@ constexpr auto luau_fixtures_dir = u8R"vise(@PROJECT_SOURCE_DIR@/plugins/luau/te
         COMMAND vise_luau_engine_audio_tests
     )
     set_tests_properties(vise.offline.luau_engine_audio PROPERTIES TIMEOUT 15)
+
+    add_executable(vise_luau_law_runtime_tests
+        tests/law_runtime_tests.cpp
+        src/law_runtime.cpp
+    )
+    target_compile_features(vise_luau_law_runtime_tests PRIVATE cxx_std_20)
+    target_link_libraries(vise_luau_law_runtime_tests PRIVATE vise::offline_core vise_luau_host_api)
+    if(MSVC)
+        target_compile_options(vise_luau_law_runtime_tests PRIVATE /W4 /WX /permissive- /utf-8)
+    else()
+        target_compile_options(vise_luau_law_runtime_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(
+        NAME vise.offline.luau_law_runtime
+        COMMAND vise_luau_law_runtime_tests
+    )
+    set_tests_properties(vise.offline.luau_law_runtime PROPERTIES TIMEOUT 15)
 endif()
 
 if(VISE_BUILD_LUAU_PLUGIN)
