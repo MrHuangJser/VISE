@@ -77,6 +77,108 @@ struct OutputMatch {
     std::string text;
 };
 
+struct VfsPresetSummary {
+    std::string id;
+    std::string title;
+    std::string description;
+    std::string group;
+    bool enabled = false;
+    bool default_enabled = true;
+    std::string mod_relative;
+    size_t patch_count = 0;
+    std::vector<std::string> patches;
+};
+
+struct VfsConflictSummary {
+    std::string target;
+    std::string mod_a;
+    std::string mod_b;
+    std::string field;
+    std::string path;
+    std::string detail;
+};
+
+struct VfsStateSnapshot {
+    std::string schema;
+    bool ok = false;
+    std::string reason;
+    std::string request_id;
+    std::string error;
+    uint64_t generation = 0;
+    bool rescan_pending = false;
+
+    std::string l1_hook;
+    bool l1_enabled = false;
+    size_t l1_files = 0;
+    size_t l1_mounts_count = 0;
+    std::vector<std::string> l1_mounts;
+    uint64_t l1_lookups = 0;
+    uint64_t l1_hits = 0;
+    uint64_t l1_rewrites = 0;
+    size_t l1_case_collisions = 0;
+
+    std::string l2_hook;
+    bool l2_enabled = false;
+    size_t l2_files = 0;
+    size_t l2_bound = 0;
+    size_t l2_pending = 0;
+    size_t l2_failed = 0;
+    uint64_t l2_mount_intercepts = 0;
+    uint64_t l2_addons = 0;
+    uint64_t l2_late_replacements = 0;
+    size_t l2_stem_collisions = 0;
+
+    bool patches_enabled = false;
+    uint64_t patches_generation = 0;
+    size_t patches_seen = 0;
+    size_t patches_ok = 0;
+    size_t patch_targets = 0;
+    size_t patch_warnings = 0;
+    size_t patch_errors = 0;
+    size_t patch_skipped = 0;
+    size_t patch_applied_targets = 0;
+    size_t patch_binary_skips = 0;
+    size_t patch_runtime_failures = 0;
+    size_t patch_conflict_count = 0;
+    std::vector<VfsConflictSummary> conflicts;
+    std::vector<std::string> patch_messages;
+
+    std::vector<VfsPresetSummary> presets;
+    size_t presets_enabled = 0;
+    size_t total_conflicts = 0;
+};
+
+struct VfsQueryPayload {
+    std::string view{"status"};
+    bool reply_console = false;
+    std::string request_id;
+};
+
+struct VfsPresetSetPayload {
+    std::string id;
+    bool enabled = false;
+    bool rescan = true;
+    bool reply_console = false;
+    std::string request_id;
+};
+
+bool is_valid_vfs_preset_id(std::string_view id) noexcept;
+std::string build_vfs_query_json(std::string_view view = "status",
+                                 bool reply_console = true,
+                                 std::string_view request_id = {});
+std::string build_vfs_rescan_json(bool reply_console = true,
+                                  std::string_view request_id = {});
+std::string build_vfs_preset_set_json(std::string_view id,
+                                      bool enabled,
+                                      bool rescan = true,
+                                      bool reply_console = true,
+                                      std::string_view request_id = {});
+std::optional<VfsQueryPayload> parse_vfs_query_json(std::string_view json);
+std::optional<VfsPresetSetPayload> parse_vfs_preset_set_json(std::string_view json);
+std::optional<VfsStateSnapshot> parse_vfs_state_json(std::string_view json);
+std::vector<std::string> format_vfs_state_lines(const VfsStateSnapshot& state,
+                                                std::string_view view = "status");
+
 struct Diagnostics {
     std::function<std::vector<std::string>(std::string_view args)> packages;
     std::function<std::vector<std::string>(std::string_view args)> plugins;
@@ -87,6 +189,7 @@ struct Diagnostics {
     std::function<std::vector<std::string>()> status;
     std::function<vise_status_t(std::string_view name, std::string_view payload_json)> emit_event;
     std::function<std::vector<std::string>()> complete_plugins;
+    std::function<std::vector<std::string>()> complete_vfs_presets;
 };
 
 using Invoke = std::function<vise_status_t(uint64_t, NativeCall&)>;
@@ -154,6 +257,11 @@ public:
     void set_diagnostics(Diagnostics diag);
     std::vector<std::string> recent_hitch_logs(size_t max_count = 8) const;
 
+    // Runtime VFS state bridge (`vise.vfs.state`) for live preset tab-completion & inspection.
+    bool ingest_vfs_state_json(std::string_view payload_json);
+    std::vector<std::string> known_vfs_presets() const;
+    std::optional<VfsStateSnapshot> last_vfs_state() const;
+
 private:
     struct OutputEntry {
         std::string text;
@@ -178,6 +286,7 @@ private:
     void execute_alias(std::string_view rest);
     void execute_eval(std::string_view rest);
     void execute_emit(std::string_view rest);
+    void execute_vfs(const std::vector<std::string>& words);
     void execute_help(std::string_view topic);
     void peek(const std::vector<std::string>& words);
     void print(const std::string& text);
@@ -203,6 +312,8 @@ private:
     size_t index_ = 0, offset_ = 0, limit_, history_limit_ = 64;
     FilterState filter_;
     SearchState search_;
+    std::optional<VfsStateSnapshot> last_vfs_state_;
+    std::vector<std::string> vfs_presets_;
     std::atomic<bool> show_log_{true};
 };
 

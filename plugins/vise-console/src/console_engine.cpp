@@ -1,5 +1,7 @@
 #include "console_engine.hpp"
+#include "console_diagnostics.hpp"
 
+#include <vise/mod_package.hpp>
 #include <vise/native_registry.hpp>
 #include <vise_game.hpp>
 
@@ -25,10 +27,10 @@ constexpr size_t kMaxAliasBodyLen = 512;
 constexpr size_t kMaxHistoryFileBytes = 256u * 1024u;
 constexpr size_t kMaxHistoryLineBytes = 1024u;
 
-constexpr std::array<std::string_view, 22> kBuiltinCommands = {
+constexpr std::array<std::string_view, 23> kBuiltinCommands = {
     "alias",    "clear",   "emit",   "eval",    "filter",  "find",   "hash", "help",
     "history",  "log",     "lua",    "packages","peek",    "perf",   "plugins",
-    "reload",   "scripts", "search", "set",     "status",  "unalias","vars",
+    "reload",   "scripts", "search", "set",     "status",  "unalias","vars", "vfs",
 };
 
 std::string upper(std::string_view text)
@@ -456,7 +458,366 @@ constexpr ViseBuiltin kViseBuiltins[] = {
     {"VISE::_SET_VEHICLE_STOCK_ENGINE_MUTED", 0x56495345454D5554ull},
     {"VISE::_SET_VEHICLE_ENGINE_SOUND_ALIAS", 0x5649534545414C53ull},
 };
+uint64_t parse_json_u64(const mod_package::detail::JsonValue* val, uint64_t fallback = 0u)
+{
+    if (!val || val->type != mod_package::detail::JsonValue::Type::number)
+        return fallback;
+    uint64_t out = 0u;
+    const auto* begin = val->text.data();
+    const auto* end = begin + val->text.size();
+    const auto res = std::from_chars(begin, end, out, 10);
+    if (res.ec != std::errc{} || res.ptr != end)
+        return fallback;
+    return out;
+}
+
+size_t parse_json_size(const mod_package::detail::JsonValue* val, size_t fallback = 0u)
+{
+    return static_cast<size_t>(parse_json_u64(val, static_cast<uint64_t>(fallback)));
+}
+
+bool parse_json_bool(const mod_package::detail::JsonValue* val, bool fallback = false)
+{
+    if (!val || val->type != mod_package::detail::JsonValue::Type::boolean)
+        return fallback;
+    return val->boolean;
+}
+
+std::string parse_json_str(const mod_package::detail::JsonValue* val, std::string_view fallback = {})
+{
+    if (!val || val->type != mod_package::detail::JsonValue::Type::string)
+        return std::string(fallback);
+    return val->text;
+}
+
+std::vector<std::string> split_ws_simple(std::string_view text)
+{
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < text.size()) {
+        while (i < text.size() && (text[i] == ' ' || text[i] == '\t'))
+            ++i;
+        if (i >= text.size())
+            break;
+        const size_t start = i;
+        while (i < text.size() && text[i] != ' ' && text[i] != '\t')
+            ++i;
+        out.emplace_back(text.substr(start, i - start));
+    }
+    return out;
+}
+
 } // namespace
+
+bool is_valid_vfs_preset_id(std::string_view id) noexcept
+{
+    if (id.empty() || id.size() > 64u)
+        return false;
+    const unsigned char first = static_cast<unsigned char>(id.front());
+    if (!((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')))
+        return false;
+    for (const char ch : id) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'))
+            return false;
+    }
+    return true;
+}
+
+std::string build_vfs_query_json(std::string_view view, bool reply_console, std::string_view request_id)
+{
+    const std::string_view eff_view = view.empty() ? "status"sv : view;
+    std::string out = "{\"view\":\"" + json_escape(eff_view) +
+                      "\",\"reply_console\":" + (reply_console ? "true" : "false");
+    if (!request_id.empty())
+        out += ",\"request_id\":\"" + json_escape(request_id) + "\"";
+    out += "}";
+    return out;
+}
+
+std::string build_vfs_rescan_json(bool reply_console, std::string_view request_id)
+{
+    std::string out = std::string("{\"reply_console\":") + (reply_console ? "true" : "false");
+    if (!request_id.empty())
+        out += ",\"request_id\":\"" + json_escape(request_id) + "\"";
+    out += "}";
+    return out;
+}
+
+std::string build_vfs_preset_set_json(std::string_view id, bool enabled, bool rescan,
+                                      bool reply_console, std::string_view request_id)
+{
+    std::string out = "{\"id\":\"" + json_escape(id) +
+                      "\",\"enabled\":" + (enabled ? "true" : "false") +
+                      ",\"rescan\":" + (rescan ? "true" : "false") +
+                      ",\"reply_console\":" + (reply_console ? "true" : "false");
+    if (!request_id.empty())
+        out += ",\"request_id\":\"" + json_escape(request_id) + "\"";
+    out += "}";
+    return out;
+}
+
+std::optional<VfsQueryPayload> parse_vfs_query_json(std::string_view json)
+{
+    VfsQueryPayload out{};
+    const auto trimmed = trim(json);
+    if (trimmed.empty())
+        return out;
+    mod_package::detail::JsonValue root;
+    mod_package::detail::JsonReader reader(trimmed);
+    if (!reader.parse(root) || root.type != mod_package::detail::JsonValue::Type::object)
+        return std::nullopt;
+    using Type = mod_package::detail::JsonValue::Type;
+    if (const auto* view = mod_package::detail::member(root, "view")) {
+        if (view->type != Type::string || view->text.empty())
+            return std::nullopt;
+        out.view = view->text;
+    }
+    if (const auto* rc = mod_package::detail::member(root, "reply_console")) {
+        if (rc->type != Type::boolean)
+            return std::nullopt;
+        out.reply_console = rc->boolean;
+    } else if (const auto* src = mod_package::detail::member(root, "source");
+               src && src->type == Type::string && src->text == "console") {
+        out.reply_console = true;
+    }
+    if (const auto* req = mod_package::detail::member(root, "request_id")) {
+        if (req->type != Type::string && req->type != Type::number)
+            return std::nullopt;
+        out.request_id = req->text;
+    }
+    return out;
+}
+
+std::optional<VfsPresetSetPayload> parse_vfs_preset_set_json(std::string_view json)
+{
+    mod_package::detail::JsonValue root;
+    mod_package::detail::JsonReader reader(json);
+    if (!reader.parse(root) || root.type != mod_package::detail::JsonValue::Type::object)
+        return std::nullopt;
+    using Type = mod_package::detail::JsonValue::Type;
+    const auto* id = mod_package::detail::member(root, "id");
+    const auto* enabled = mod_package::detail::member(root, "enabled");
+    if (!id || id->type != Type::string || !is_valid_vfs_preset_id(id->text))
+        return std::nullopt;
+    if (!enabled || enabled->type != Type::boolean)
+        return std::nullopt;
+
+    VfsPresetSetPayload out{};
+    out.id = id->text;
+    out.enabled = enabled->boolean;
+    if (const auto* rescan = mod_package::detail::member(root, "rescan")) {
+        if (rescan->type != Type::boolean)
+            return std::nullopt;
+        out.rescan = rescan->boolean;
+    }
+    if (const auto* rc = mod_package::detail::member(root, "reply_console")) {
+        if (rc->type != Type::boolean)
+            return std::nullopt;
+        out.reply_console = rc->boolean;
+    } else if (const auto* src = mod_package::detail::member(root, "source");
+               src && src->type == Type::string && src->text == "console") {
+        out.reply_console = true;
+    }
+    if (const auto* req = mod_package::detail::member(root, "request_id")) {
+        if (req->type != Type::string && req->type != Type::number)
+            return std::nullopt;
+        out.request_id = req->text;
+    }
+    return out;
+}
+
+std::optional<VfsStateSnapshot> parse_vfs_state_json(std::string_view json)
+{
+    mod_package::detail::JsonValue root;
+    mod_package::detail::JsonReader reader(json);
+    if (!reader.parse(root) || root.type != mod_package::detail::JsonValue::Type::object)
+        return std::nullopt;
+
+    using Type = mod_package::detail::JsonValue::Type;
+    const auto* schema = mod_package::detail::member(root, "schema");
+    if (!schema || schema->type != Type::string || schema->text != "vise.vfs.state.v1")
+        return std::nullopt;
+
+    VfsStateSnapshot out{};
+    out.schema = schema->text;
+    out.ok = parse_json_bool(mod_package::detail::member(root, "ok"), false);
+    out.reason = parse_json_str(mod_package::detail::member(root, "reason"), "query");
+    if (const auto* req = mod_package::detail::member(root, "request_id");
+        req && (req->type == Type::string || req->type == Type::number)) {
+        out.request_id = req->text;
+    }
+    out.error = parse_json_str(mod_package::detail::member(root, "error"));
+    out.generation = parse_json_u64(mod_package::detail::member(root, "generation"), 0u);
+    out.rescan_pending = parse_json_bool(mod_package::detail::member(root, "rescan_pending"), false);
+
+    if (const auto* l1 = mod_package::detail::member(root, "layer1"); l1 && l1->type == Type::object) {
+        out.l1_hook = parse_json_str(mod_package::detail::member(*l1, "hook"), "deferred");
+        out.l1_enabled = parse_json_bool(mod_package::detail::member(*l1, "enabled"), false);
+        out.l1_files = parse_json_size(mod_package::detail::member(*l1, "files"), 0u);
+        out.l1_mounts_count = parse_json_size(mod_package::detail::member(*l1, "mounts_count"), 0u);
+        out.l1_lookups = parse_json_u64(mod_package::detail::member(*l1, "lookups"), 0u);
+        out.l1_hits = parse_json_u64(mod_package::detail::member(*l1, "hits"), 0u);
+        out.l1_rewrites = parse_json_u64(mod_package::detail::member(*l1, "rewrites"), 0u);
+        out.l1_case_collisions = parse_json_size(mod_package::detail::member(*l1, "case_collisions"), 0u);
+        if (const auto* mounts = mod_package::detail::member(*l1, "mounts");
+            mounts && mounts->type == Type::array) {
+            for (const auto& item : mounts->array) {
+                if (item.type == Type::string)
+                    out.l1_mounts.push_back(item.text);
+            }
+        }
+    }
+
+    if (const auto* l2 = mod_package::detail::member(root, "layer2"); l2 && l2->type == Type::object) {
+        out.l2_hook = parse_json_str(mod_package::detail::member(*l2, "hook"), "deferred");
+        out.l2_enabled = parse_json_bool(mod_package::detail::member(*l2, "enabled"), false);
+        out.l2_files = parse_json_size(mod_package::detail::member(*l2, "files"), 0u);
+        out.l2_bound = parse_json_size(mod_package::detail::member(*l2, "bound"), 0u);
+        out.l2_pending = parse_json_size(mod_package::detail::member(*l2, "pending"), 0u);
+        out.l2_failed = parse_json_size(mod_package::detail::member(*l2, "failed"), 0u);
+        out.l2_mount_intercepts = parse_json_u64(mod_package::detail::member(*l2, "mount_intercepts"), 0u);
+        out.l2_addons = parse_json_u64(mod_package::detail::member(*l2, "addons"), 0u);
+        out.l2_late_replacements = parse_json_u64(mod_package::detail::member(*l2, "late_replacements"), 0u);
+        out.l2_stem_collisions = parse_json_size(mod_package::detail::member(*l2, "stem_collisions"), 0u);
+    }
+
+    if (const auto* patches = mod_package::detail::member(root, "patches");
+        patches && patches->type == Type::object) {
+        out.patches_enabled = parse_json_bool(mod_package::detail::member(*patches, "enabled"), false);
+        out.patches_generation = parse_json_u64(mod_package::detail::member(*patches, "generation"), 0u);
+        out.patches_seen = parse_json_size(mod_package::detail::member(*patches, "files_seen"), 0u);
+        out.patches_ok = parse_json_size(mod_package::detail::member(*patches, "files_ok"), 0u);
+        out.patch_targets = parse_json_size(mod_package::detail::member(*patches, "targets"), 0u);
+        out.patch_warnings = parse_json_size(mod_package::detail::member(*patches, "warnings"), 0u);
+        out.patch_errors = parse_json_size(mod_package::detail::member(*patches, "errors"), 0u);
+        out.patch_skipped = parse_json_size(mod_package::detail::member(*patches, "skipped"), 0u);
+        out.patch_applied_targets = parse_json_size(mod_package::detail::member(*patches, "applied_targets"), 0u);
+        out.patch_binary_skips = parse_json_size(mod_package::detail::member(*patches, "binary_skips"), 0u);
+        out.patch_runtime_failures = parse_json_size(mod_package::detail::member(*patches, "runtime_failures"), 0u);
+        out.patch_conflict_count = parse_json_size(mod_package::detail::member(*patches, "conflict_count"), 0u);
+        if (const auto* conflicts = mod_package::detail::member(*patches, "conflicts");
+            conflicts && conflicts->type == Type::array) {
+            for (const auto& entry : conflicts->array) {
+                if (entry.type != Type::object)
+                    continue;
+                VfsConflictSummary c{};
+                c.target = parse_json_str(mod_package::detail::member(entry, "target"));
+                c.mod_a = parse_json_str(mod_package::detail::member(entry, "mod_a"));
+                c.mod_b = parse_json_str(mod_package::detail::member(entry, "mod_b"));
+                c.field = parse_json_str(mod_package::detail::member(entry, "field"));
+                c.path = parse_json_str(mod_package::detail::member(entry, "path"));
+                c.detail = parse_json_str(mod_package::detail::member(entry, "detail"));
+                out.conflicts.push_back(std::move(c));
+            }
+            if (out.patch_conflict_count == 0u && !out.conflicts.empty())
+                out.patch_conflict_count = out.conflicts.size();
+        }
+        if (const auto* msgs = mod_package::detail::member(*patches, "messages");
+            msgs && msgs->type == Type::array) {
+            for (const auto& m : msgs->array) {
+                if (m.type == Type::string)
+                    out.patch_messages.push_back(m.text);
+            }
+        }
+    }
+
+    if (const auto* presets = mod_package::detail::member(root, "presets");
+        presets && presets->type == Type::array) {
+        for (const auto& entry : presets->array) {
+            if (entry.type != Type::object)
+                continue;
+            const std::string pid = parse_json_str(mod_package::detail::member(entry, "id"));
+            if (pid.empty())
+                continue;
+            VfsPresetSummary p{};
+            p.id = pid;
+            p.title = parse_json_str(mod_package::detail::member(entry, "title"));
+            p.description = parse_json_str(mod_package::detail::member(entry, "description"));
+            p.group = parse_json_str(mod_package::detail::member(entry, "group"));
+            p.enabled = parse_json_bool(mod_package::detail::member(entry, "enabled"), false);
+            p.default_enabled = parse_json_bool(mod_package::detail::member(entry, "default_enabled"), true);
+            p.mod_relative = parse_json_str(mod_package::detail::member(entry, "mod_relative"));
+            p.patch_count = parse_json_size(mod_package::detail::member(entry, "patch_count"), 0u);
+            if (const auto* pfiles = mod_package::detail::member(entry, "patches");
+                pfiles && pfiles->type == Type::array) {
+                for (const auto& pf : pfiles->array) {
+                    if (pf.type == Type::string)
+                        p.patches.push_back(pf.text);
+                }
+                if (p.patch_count == 0u)
+                    p.patch_count = p.patches.size();
+            }
+            if (p.enabled)
+                ++out.presets_enabled;
+            out.presets.push_back(std::move(p));
+        }
+    }
+
+    out.total_conflicts = out.patch_conflict_count + out.l1_case_collisions + out.l2_stem_collisions;
+    if (const auto* counts = mod_package::detail::member(root, "counts");
+        counts && counts->type == Type::object) {
+        if (const auto* c = mod_package::detail::member(*counts, "conflicts"))
+            out.total_conflicts = parse_json_size(c, out.total_conflicts);
+        if (const auto* pe = mod_package::detail::member(*counts, "presets_enabled"))
+            out.presets_enabled = parse_json_size(pe, out.presets_enabled);
+    }
+    return out;
+}
+
+std::vector<std::string> format_vfs_state_lines(const VfsStateSnapshot& state, std::string_view view)
+{
+    std::vector<std::string> lines;
+    if (!state.ok) {
+        lines.push_back("! [vfs] " + (state.error.empty() ? std::string("operation failed") : state.error));
+        return lines;
+    }
+    const auto v = lower(trim(view));
+    if (v == "presets") {
+        lines.push_back("= [vfs] presets (" + std::to_string(state.presets_enabled) + "/" +
+                        std::to_string(state.presets.size()) + " enabled):");
+        if (state.presets.empty()) {
+            lines.push_back("  (no XML tuning presets discovered)");
+            return lines;
+        }
+        for (const auto& p : state.presets) {
+            std::string row = p.enabled ? "  [ON ] " : "  [OFF] ";
+            row += p.id;
+            if (!p.title.empty())
+                row += "  \"" + p.title + "\"";
+            if (!p.group.empty())
+                row += "  group=" + p.group;
+            row += "  (" + std::to_string(p.patch_count) + " patch(es))";
+            lines.push_back(std::move(row));
+        }
+        return lines;
+    }
+
+    lines.push_back("= [vfs] L1: " + (state.l1_hook.empty() ? std::string("deferred") : state.l1_hook) +
+                    " (" + (state.l1_enabled ? "on" : "off") + ")" +
+                    " files=" + std::to_string(state.l1_files) +
+                    " mounts=" + std::to_string(state.l1_mounts_count) +
+                    " hits=" + std::to_string(state.l1_hits) + "/" + std::to_string(state.l1_lookups) +
+                    " | L2: " + (state.l2_hook.empty() ? std::string("deferred") : state.l2_hook) +
+                    " (" + (state.l2_enabled ? "on" : "off") + ")" +
+                    " files=" + std::to_string(state.l2_files) +
+                    " bound=" + std::to_string(state.l2_bound) +
+                    " failed=" + std::to_string(state.l2_failed));
+    lines.push_back("= [vfs] patches: " + std::string(state.patches_enabled ? "on" : "off") +
+                    " files=" + std::to_string(state.patches_ok) + "/" + std::to_string(state.patches_seen) +
+                    " targets=" + std::to_string(state.patch_targets) +
+                    " applied=" + std::to_string(state.patch_applied_targets) +
+                    " presets=" + std::to_string(state.presets_enabled) + "/" +
+                    std::to_string(state.presets.size()) +
+                    " conflicts=" + std::to_string(state.patch_conflict_count) +
+                    " warn=" + std::to_string(state.patch_warnings) +
+                    " err=" + std::to_string(state.patch_errors));
+    for (const auto& c : state.conflicts) {
+        lines.push_back("  conflict: " + c.mod_a + " vs " + c.mod_b + " on " + c.target +
+                        " (" + c.path + " " + c.field + ")");
+    }
+    return lines;
+}
 
 std::string FilterState::describe() const
 {
@@ -809,9 +1170,11 @@ std::vector<std::string> Engine::complete(std::string_view text, size_t* out_tok
     std::map<std::string, std::string> alias_copy;
     std::vector<std::string> var_names;
     std::vector<std::string> tags;
+    std::vector<std::string> cached_vfs_presets;
     {
         std::lock_guard lock(mutex_);
         alias_copy = aliases_;
+        cached_vfs_presets = vfs_presets_;
         std::set<std::string> tag_set;
         for (const auto& entry : output_) {
             if (!entry.tag.empty())
@@ -874,10 +1237,16 @@ std::vector<std::string> Engine::complete(std::string_view text, size_t* out_tok
     const auto arg_prefix = text.substr(arg_start);
 
     std::string cmd = lower(text.substr(lead, first_space - lead));
+    std::string expanded_prefix_str;
     if (auto it = alias_copy.find(cmd); it != alias_copy.end()) {
-        const auto expanded_word = leading_word(trim(it->second));
-        if (!expanded_word.empty())
+        const auto exp = trim(it->second);
+        const auto expanded_word = leading_word(exp);
+        if (!expanded_word.empty()) {
             cmd = lower(expanded_word);
+            expanded_prefix_str = std::string(exp);
+            const auto after_alias = text.substr(first_space, arg_start - first_space);
+            expanded_prefix_str.append(after_alias);
+        }
     }
 
     std::vector<std::string> pool;
@@ -917,7 +1286,26 @@ std::vector<std::string> Engine::complete(std::string_view text, size_t* out_tok
                 "vise.state", "vise.game", "vise.ui", "vise.storage", "vise.natives"};
     } else if (cmd == "emit") {
         pool = {"vise.console.print", "vise.console.eval", "vise.console.register_alias",
-                "vise.language"};
+                "vise.language", "vise.vfs.query", "vise.vfs.rescan",
+                "vise.vfs.preset.set", "vise.vfs.state"};
+    } else if (cmd == "vfs") {
+        const std::string_view before_arg = expanded_prefix_str.empty()
+            ? text.substr(lead, arg_start - lead)
+            : std::string_view(expanded_prefix_str);
+        const auto prev_tokens = split_ws_simple(before_arg);
+        if (prev_tokens.size() <= 1u) {
+            pool = {"status", "rescan", "presets", "preset"};
+        } else if (lower(prev_tokens[1]) == "preset") {
+            if (prev_tokens.size() == 2u) {
+                pool = cached_vfs_presets;
+                if (diag_.complete_vfs_presets) {
+                    for (auto& p : diag_.complete_vfs_presets())
+                        pool.push_back(std::move(p));
+                }
+            } else if (prev_tokens.size() == 3u) {
+                pool = {"on", "off"};
+            }
+        }
     } else if (cmd == "find") {
         if (!arg_prefix.empty()) {
             for (auto& nat : catalog.complete(arg_prefix))
@@ -1186,6 +1574,45 @@ bool Engine::matches_search(std::string_view line) const
 void Engine::set_diagnostics(Diagnostics diag)
 {
     diag_ = std::move(diag);
+}
+
+bool Engine::ingest_vfs_state_json(std::string_view payload_json)
+{
+    auto parsed = parse_vfs_state_json(payload_json);
+    if (!parsed)
+        return false;
+    std::vector<std::string> ids;
+    ids.reserve(parsed->presets.size());
+    for (const auto& preset : parsed->presets)
+        ids.push_back(preset.id);
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    std::lock_guard lock(mutex_);
+    vfs_presets_ = std::move(ids);
+    last_vfs_state_ = std::move(*parsed);
+    return true;
+}
+
+std::vector<std::string> Engine::known_vfs_presets() const
+{
+    std::vector<std::string> out;
+    {
+        std::lock_guard lock(mutex_);
+        out = vfs_presets_;
+    }
+    if (diag_.complete_vfs_presets) {
+        auto extra = diag_.complete_vfs_presets();
+        out.insert(out.end(), std::make_move_iterator(extra.begin()), std::make_move_iterator(extra.end()));
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+std::optional<VfsStateSnapshot> Engine::last_vfs_state() const
+{
+    std::lock_guard lock(mutex_);
+    return last_vfs_state_;
 }
 
 std::vector<std::string> Engine::recent_hitch_logs(size_t max_count) const
@@ -1629,9 +2056,70 @@ void Engine::execute_emit(std::string_view rest)
           (payload.empty() ? "" : (" (" + std::to_string(payload.size()) + " bytes)")));
 }
 
+void Engine::execute_vfs(const std::vector<std::string>& words)
+{
+    if (!diag_.emit_event)
+        throw Error("host event bus unavailable");
+
+    auto emit_or_throw = [&](std::string_view event_name, const std::string& payload) {
+        const auto status = diag_.emit_event(event_name, payload);
+        if (status != VISE_OK)
+            throw Error("vfs " + std::string(event_name) + ": " + vise_status_name(status));
+    };
+
+    const std::string sub = words.size() >= 2u ? lower(words[1]) : std::string("status");
+    if (sub == "status") {
+        if (words.size() > 2u)
+            throw Error("vfs status");
+        emit_or_throw("vise.vfs.query", build_vfs_query_json("status", true));
+        print("= vfs: queried status (emitted vise.vfs.query)");
+        return;
+    }
+    if (sub == "rescan") {
+        if (words.size() > 2u)
+            throw Error("vfs rescan");
+        emit_or_throw("vise.vfs.rescan", build_vfs_rescan_json(true));
+        print("= vfs: requested rescan (emitted vise.vfs.rescan)");
+        return;
+    }
+    if (sub == "presets") {
+        if (words.size() > 2u)
+            throw Error("vfs presets");
+        emit_or_throw("vise.vfs.query", build_vfs_query_json("presets", true));
+        print("= vfs: queried presets (emitted vise.vfs.query)");
+        return;
+    }
+    if (sub == "preset") {
+        if (words.size() != 4u)
+            throw Error("vfs preset <id> on|off");
+        const std::string id = lower(words[2]);
+        if (!is_valid_vfs_preset_id(id))
+            throw Error("invalid preset id: " + words[2]);
+        const std::string flag = lower(words[3]);
+        bool enabled = false;
+        if (flag == "on" || flag == "true" || flag == "1")
+            enabled = true;
+        else if (flag == "off" || flag == "false" || flag == "0")
+            enabled = false;
+        else
+            throw Error("vfs preset <id> on|off");
+        emit_or_throw("vise.vfs.preset.set", build_vfs_preset_set_json(id, enabled, true, true));
+        print("= vfs: preset " + id + " -> " + (enabled ? "on" : "off") + " (emitted vise.vfs.preset.set)");
+        return;
+    }
+    throw Error("vfs [status|rescan|presets|preset <id> on|off]");
+}
+
 void Engine::execute_help(std::string_view topic)
 {
     const auto k = upper(trim(topic));
+    if (k == "VFS") {
+        print("vfs status                   query live Layer 1/2 overrides, XML patches, and conflicts");
+        print("vfs rescan                   hot-rescan mods/, mods/stream/, packages, and XML patches");
+        print("vfs presets                  list discovered XML tuning presets and active state");
+        print("vfs preset <id> on|off       enable or disable an XML tuning preset and rescan");
+        return;
+    }
     if (k == "FILTER") {
         print("filter [off|clear|reset|all]");
         print("filter [trace|debug|info|warn|error] [<tag>] [--exact] [--invert] [--logs]");
@@ -1667,6 +2155,7 @@ void Engine::execute_help(std::string_view topic)
     print("filter [info|warn|error|<tag>|off]   search [--filter] <query>   history [clear|search <q>]");
     print("alias [name = cmd]   unalias <name>   emit <event> [json]   status");
     print("packages   plugins   perf   reload [luau|plugins|all|<name>]   scripts   eval|lua <code>");
+    print("vfs [status|rescan|presets|preset <id> on|off]");
 }
 
 void Engine::execute(const std::string& line, size_t alias_depth)
@@ -1767,6 +2256,8 @@ void Engine::execute(const std::string& line, size_t alias_depth)
         if (!diag_.scripts)
             throw Error("Luau scripts listing unavailable");
         print_lines(diag_.scripts(rest));
+    } else if (cmd == "VFS") {
+        execute_vfs(words);
     } else if (cmd == "STATUS") {
         if (diag_.status)
             print_lines(diag_.status());

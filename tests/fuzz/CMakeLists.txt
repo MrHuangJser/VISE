@@ -46,4 +46,36 @@ if(NOT VISE_LIBFUZZER)
 
     add_test(NAME vise.offline.luau_font_fuzz_smoke COMMAND vise_luau_font_fuzz_tests)
     set_tests_properties(vise.offline.luau_font_fuzz_smoke PROPERTIES TIMEOUT 15)
+
+    if(TARGET vise_console_engine)
+        add_executable(vise_vfs_event_bridge_tests
+            "${PROJECT_SOURCE_DIR}/tests/vfs_event_bridge_tests.cpp"
+        )
+        target_link_libraries(vise_vfs_event_bridge_tests PRIVATE
+            vise_console_engine
+            vise::offline_core
+        )
+        target_include_directories(vise_vfs_event_bridge_tests PRIVATE
+            "${PROJECT_SOURCE_DIR}/plugins/vise-console/src"
+        )
+        target_compile_features(vise_vfs_event_bridge_tests PRIVATE cxx_std_20)
+        if(MSVC)
+            target_compile_options(vise_vfs_event_bridge_tests PRIVATE /W4 /WX /permissive- /utf-8)
+        else()
+            target_compile_options(vise_vfs_event_bridge_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        endif()
+        if(WIN32 AND TARGET vise_vfs_asi)
+            add_dependencies(vise_vfs_event_bridge_tests vise_vfs_asi)
+            add_test(
+                NAME vise.offline.vfs_event_bridge
+                COMMAND vise_vfs_event_bridge_tests $<TARGET_FILE:vise_vfs_asi>
+            )
+        else()
+            add_test(
+                NAME vise.offline.vfs_event_bridge
+                COMMAND vise_vfs_event_bridge_tests
+            )
+        endif()
+        set_tests_properties(vise.offline.vfs_event_bridge PROPERTIES TIMEOUT 30)
+    endif()
 endif()

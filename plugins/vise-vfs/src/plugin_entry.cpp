@@ -258,6 +258,9 @@ void on_meta_path(const char* filename, void* user) noexcept;
 struct VfsRuntime {
     const vise_host_api_v1* host = nullptr;
     vise_handle_t tick_handle{};
+    vise_handle_t ev_preset_set_handle{};
+    vise_handle_t ev_rescan_handle{};
+    vise_handle_t ev_query_handle{};
     vise::scarlett::ImageCache image{};
     vise_vfs::AttachRetry device_retry{};
     vise_vfs::AttachRetry stream_retry{};
@@ -370,7 +373,9 @@ struct VfsRuntime {
     vise_menu_ext_handle_t l1_stats_handle = 0u;
     vise_menu_ext_handle_t l2_stats_handle = 0u;
     vise_menu_ext_handle_t xml_stats_handle = 0u;
+    std::mutex preset_mutex{};
     vise_vfs::xml_presets::PresetRegistry preset_registry{};
+    bool presets_scanned = false;
     std::vector<std::unique_ptr<PresetToggleBinding>> preset_toggles{};
     std::string last_l1_stats_label{};
     std::string last_l2_stats_label{};
@@ -379,6 +384,39 @@ struct VfsRuntime {
     uint64_t last_anim_catalog_gen = 0u;
     // Title thread only. One headroom line after the stream hook is live.
     bool streaming_pool_headroom_logged = false;
+
+    // Live XML patch conflict & runtime materialization telemetry (reset on scan).
+    struct RecordedPatchConflict {
+        std::string target;
+        std::string mod_a;
+        std::string mod_b;
+        std::string field;
+        std::string path;
+        std::string detail;
+    };
+    static constexpr std::size_t kMaxRecordedConflicts = 64u;
+    std::mutex patch_telemetry_mutex{};
+    std::vector<RecordedPatchConflict> patch_conflicts{};
+    std::size_t patch_conflicts_total = 0u;
+    std::unordered_set<std::string> patch_applied_targets{};
+    std::size_t patch_binary_skips = 0u;
+    std::size_t patch_runtime_failures = 0u;
+
+    // Pending event-bus state broadcast after an asynchronous rescan / preset toggle.
+    struct PendingVfsBroadcast {
+        bool pending = false;
+        bool ok = true;
+        bool reply_console = false;
+        std::string reason;
+        std::string view;
+        std::string request_id;
+        std::string error;
+        std::string preset_id;
+        bool preset_enabled = false;
+    };
+    std::mutex broadcast_mutex{};
+    PendingVfsBroadcast pending_rescan_broadcast{};
+    std::atomic<uint64_t> vfs_state_generation{0u};
 
     VfsRuntime() = default;
     VfsRuntime(const VfsRuntime&) = delete;
@@ -447,11 +485,115 @@ void attach_host_and_flush_early_logs(VfsRuntime& rt, const vise_host_api_v1* ho
     }
 }
 
+void record_patch_conflict_locked(VfsRuntime& rt, VfsRuntime::RecordedPatchConflict entry) {
+    for (const auto& existing : rt.patch_conflicts) {
+        if (existing.target == entry.target &&
+            existing.path == entry.path &&
+            existing.field == entry.field &&
+            existing.mod_a == entry.mod_a &&
+            existing.mod_b == entry.mod_b) {
+            return;
+        }
+    }
+    ++rt.patch_conflicts_total;
+    if (rt.patch_conflicts.size() < VfsRuntime::kMaxRecordedConflicts) {
+        rt.patch_conflicts.push_back(std::move(entry));
+    }
+}
+
+void parse_conflict_lines_locked(VfsRuntime& rt, std::string_view target, std::string_view text) {
+    std::size_t pos = 0u;
+    while (pos < text.size()) {
+        const std::size_t eol = text.find('\n', pos);
+        const std::size_t end = (eol == std::string_view::npos) ? text.size() : eol;
+        std::string_view row = text.substr(pos, end - pos);
+        if (!row.empty() && row.back() == '\r') {
+            row.remove_suffix(1u);
+        }
+        constexpr std::string_view kPrefix = "conflict: ";
+        if (row.size() > kPrefix.size() && row.substr(0u, kPrefix.size()) == kPrefix) {
+            std::string_view body = row.substr(kPrefix.size());
+            const std::size_t vs_pos = body.find(" vs ");
+            const std::size_t field_pos = (vs_pos != std::string_view::npos)
+                ? body.find(" field ", vs_pos + 4u)
+                : std::string_view::npos;
+            const std::size_t path_pos = (field_pos != std::string_view::npos)
+                ? body.find(" path ", field_pos + 7u)
+                : std::string_view::npos;
+            if (vs_pos != std::string_view::npos &&
+                field_pos != std::string_view::npos &&
+                path_pos != std::string_view::npos) {
+                VfsRuntime::RecordedPatchConflict entry{};
+                entry.target = std::string(target);
+                entry.mod_a = std::string(body.substr(0u, vs_pos));
+                entry.mod_b = std::string(body.substr(vs_pos + 4u, field_pos - (vs_pos + 4u)));
+                entry.field = std::string(body.substr(field_pos + 7u, path_pos - (field_pos + 7u)));
+                std::string_view tail = body.substr(path_pos + 6u);
+                if (!tail.empty() && tail.back() == ')') {
+                    const std::size_t open = tail.rfind(" (");
+                    if (open != std::string_view::npos) {
+                        entry.detail = std::string(tail.substr(open + 2u, tail.size() - open - 3u));
+                        tail = tail.substr(0u, open);
+                    }
+                }
+                entry.path = std::string(tail);
+                record_patch_conflict_locked(rt, std::move(entry));
+            }
+        }
+        if (eol == std::string_view::npos) {
+            break;
+        }
+        pos = eol + 1u;
+    }
+}
+
+void observe_patch_log_telemetry(VfsRuntime& rt, std::string_view msg) noexcept {
+    try {
+        constexpr std::string_view kSkipped = "[vise-vfs] xml patch skipped ";
+        constexpr std::string_view kFailed = "[vise-vfs] xml patch failed ";
+        constexpr std::string_view kSuperseded = "[vise-vfs] xml patch superseded ";
+        constexpr std::string_view kApplied = "[vise-vfs] xml patch ";
+        if (msg.size() >= kSkipped.size() && msg.substr(0u, kSkipped.size()) == kSkipped) {
+            if (msg.find("target is binary") != std::string_view::npos) {
+                std::lock_guard lock(rt.patch_telemetry_mutex);
+                ++rt.patch_binary_skips;
+            }
+            return;
+        }
+        if (msg.size() >= kFailed.size() && msg.substr(0u, kFailed.size()) == kFailed) {
+            const std::string_view rest = msg.substr(kFailed.size());
+            const std::size_t delim = rest.find_first_of(" :\r\n");
+            const std::string_view target = (delim == std::string_view::npos) ? rest : rest.substr(0u, delim);
+            std::lock_guard lock(rt.patch_telemetry_mutex);
+            ++rt.patch_runtime_failures;
+            parse_conflict_lines_locked(rt, target, msg);
+            return;
+        }
+        if (msg.size() >= kSuperseded.size() && msg.substr(0u, kSuperseded.size()) == kSuperseded) {
+            return;
+        }
+        if (msg.size() >= kApplied.size() && msg.substr(0u, kApplied.size()) == kApplied) {
+            const std::string_view rest = msg.substr(kApplied.size());
+            const std::size_t delim = rest.find_first_of(" \r\n");
+            const std::string_view target = (delim == std::string_view::npos) ? rest : rest.substr(0u, delim);
+            if (!target.empty() && target.find(":/") != std::string_view::npos) {
+                std::lock_guard lock(rt.patch_telemetry_mutex);
+                if (rt.patch_applied_targets.size() < 1024u) {
+                    rt.patch_applied_targets.emplace(target);
+                }
+                parse_conflict_lines_locked(rt, target, msg);
+            }
+        }
+    } catch (...) {
+    }
+}
+
 void on_patch_log(void* user, bool warning, const char* line) {
     auto* rt = static_cast<VfsRuntime*>(user);
     if (rt == nullptr || line == nullptr) {
         return;
     }
+    observe_patch_log_telemetry(*rt, line);
     log_hook_event(*rt, warning ? VISE_LOG_WARN : VISE_LOG_INFO, line);
 }
 
@@ -490,6 +632,16 @@ bool host_can_emit_event(const vise_host_api_v1* host) noexcept {
     return host->size >= kEmitEnd;
 }
 
+bool host_can_subscribe_event(const vise_host_api_v1* host) noexcept {
+    if (host == nullptr || host->abi_major != 1u || host->abi_minor < 3u ||
+        host->subscribe_event == nullptr || host->unsubscribe_event == nullptr) {
+        return false;
+    }
+    constexpr uint32_t kUnsubEnd = static_cast<uint32_t>(offsetof(vise_host_api_v1, unsubscribe_event) +
+                                                         sizeof(host->unsubscribe_event));
+    return host->size >= kUnsubEnd;
+}
+
 void emit_vfs_event(const vise_host_api_v1* host, const char* name, const std::string& payload) noexcept {
     if (!host_can_emit_event(host) || name == nullptr) {
         return;
@@ -498,6 +650,21 @@ void emit_vfs_event(const vise_host_api_v1* host, const char* name, const std::s
         const vise_str_view_t name_view{name, std::char_traits<char>::length(name)};
         const vise_str_view_t payload_view{payload.data(), payload.size()};
         (void)host->emit_event(host->ctx, name_view, payload_view, VISE_EVENT_EMIT_DEFERRED);
+    } catch (...) {
+    }
+}
+
+void emit_console_print_line(const vise_host_api_v1* host, std::string_view text) noexcept {
+    if (!host_can_emit_event(host) || text.empty()) {
+        return;
+    }
+    try {
+        std::string payload;
+        payload.reserve(text.size() + 16u);
+        payload += "{\"text\":";
+        vise_vfs::xml_presets::detail::append_json_string(payload, text);
+        payload.push_back('}');
+        emit_vfs_event(host, "vise.console.print", payload);
     } catch (...) {
     }
 }
@@ -913,11 +1080,18 @@ void log_status_snapshot(VfsRuntime& rt) {
 }
 
 void log_patch_scan(VfsRuntime& rt, const vise_vfs::PatchScanStats& st) {
+    std::size_t conflict_count = 0u;
+    std::size_t binary_skips = 0u;
+    {
+        std::lock_guard lock(rt.patch_telemetry_mutex);
+        conflict_count = rt.patch_conflicts_total;
+        binary_skips = rt.patch_binary_skips;
+    }
     char buf[256];
     std::snprintf(buf, sizeof(buf),
-                  "[vise-vfs] patch scan: %zu file(s), %zu target(s), 0 conflict(s), 0 binary-skip(s)",
-                  st.files_ok, st.targets);
-    log_msg(rt.host, st.errors > 0u || st.warnings > 0u ? VISE_LOG_WARN : VISE_LOG_INFO, buf);
+                  "[vise-vfs] patch scan: %zu file(s), %zu target(s), %zu conflict(s), %zu binary-skip(s)",
+                  st.files_ok, st.targets, conflict_count, binary_skips);
+    log_msg(rt.host, (st.errors > 0u || st.warnings > 0u || conflict_count > 0u) ? VISE_LOG_WARN : VISE_LOG_INFO, buf);
     if (st.warnings > 0u || st.errors > 0u) {
         char extra[160];
         std::snprintf(extra, sizeof(extra),
@@ -1683,17 +1857,335 @@ std::vector<std::filesystem::path> merge_tables(VfsRuntime& rt, const PackageVfs
     return stream;
 }
 
+bool parse_patch_mask_u64(std::string_view raw, std::uint64_t& out) noexcept {
+    out = 0u;
+    if (raw.empty() || raw.size() > 20u) {
+        return false;
+    }
+    int base = 10;
+    if (raw.size() > 2u && raw[0] == '0' && (raw[1] == 'x' || raw[1] == 'X')) {
+        base = 16;
+        raw.remove_prefix(2u);
+    }
+    if (raw.empty()) {
+        return false;
+    }
+    std::uint64_t value = 0u;
+    for (const char ch : raw) {
+        unsigned digit = 0u;
+        if (ch >= '0' && ch <= '9') {
+            digit = static_cast<unsigned>(ch - '0');
+        } else if (base == 16 && ch >= 'a' && ch <= 'f') {
+            digit = static_cast<unsigned>(ch - 'a' + 10);
+        } else if (base == 16 && ch >= 'A' && ch <= 'F') {
+            digit = static_cast<unsigned>(ch - 'A' + 10);
+        } else {
+            return false;
+        }
+        if (value > (std::numeric_limits<std::uint64_t>::max() - digit) / static_cast<std::uint64_t>(base)) {
+            return false;
+        }
+        value = value * static_cast<std::uint64_t>(base) + digit;
+    }
+    out = value;
+    return true;
+}
+
+void collect_active_patch_files_for_conflicts(
+    const std::filesystem::path& root,
+    const std::filesystem::path& dir,
+    const std::string& prefix,
+    std::vector<std::pair<std::string, std::filesystem::path>>& found,
+    std::size_t depth = 0u) {
+    if (depth > 4u || found.size() >= 256u) {
+        return;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec) || ec) {
+        return;
+    }
+    std::error_code link_ec;
+    if (std::filesystem::is_symlink(dir, link_ec) && !link_ec) {
+        return;
+    }
+    std::filesystem::directory_iterator it(dir, std::filesystem::directory_options::skip_permission_denied, ec);
+    const std::filesystem::directory_iterator end{};
+    for (; !ec && it != end && found.size() < 256u; it.increment(ec)) {
+        const auto& entry = *it;
+        std::error_code entry_ec;
+        if (entry.is_symlink(entry_ec) && !entry_ec) {
+            continue;
+        }
+        if (entry.is_directory(entry_ec) && !entry_ec) {
+            const std::string dir_name = vise_vfs::patch_store_detail::ascii_lower_copy(
+                vise_vfs::patch_store_detail::path_to_utf8(entry.path().filename()));
+            if (dir_name.empty() || dir_name.front() == '.' || dir_name == ".disabled") {
+                continue;
+            }
+            if (vise_vfs::patch_store_detail::within_root(entry.path(), root)) {
+                collect_active_patch_files_for_conflicts(root, entry.path(), prefix, found, depth + 1u);
+            }
+            continue;
+        }
+        entry_ec.clear();
+        if (!entry.is_regular_file(entry_ec) || entry_ec) {
+            continue;
+        }
+        const std::string leaf = vise_vfs::patch_store_detail::ascii_lower_copy(
+            vise_vfs::patch_store_detail::path_to_utf8(entry.path().filename()));
+        if (leaf.size() < 12u || leaf.compare(leaf.size() - 12u, 12u, ".vpatch.json") != 0) {
+            continue;
+        }
+        if (vise_vfs::patch_store_detail::contains_control(leaf) ||
+            vise_vfs::patch_store_detail::has_dotdot(leaf) ||
+            !vise_vfs::patch_store_detail::within_root(entry.path(), root)) {
+            continue;
+        }
+        std::error_code rel_ec;
+        const std::filesystem::path rel = std::filesystem::relative(entry.path(), root, rel_ec);
+        if (rel_ec) {
+            continue;
+        }
+        std::string rel_utf8 = prefix.empty()
+            ? vise_vfs::patch_store_detail::path_to_utf8(rel)
+            : (prefix + "/" + vise_vfs::patch_store_detail::path_to_generic_utf8(rel));
+        if (rel_utf8.empty() || vise_vfs::patch_store_detail::contains_control(rel_utf8) ||
+            vise_vfs::patch_store_detail::has_dotdot(rel_utf8)) {
+            continue;
+        }
+        found.emplace_back(std::move(rel_utf8), entry.path());
+    }
+}
+
+void scan_static_patch_conflicts(VfsRuntime& rt,
+                                 const std::vector<vise_vfs::xml_presets::PresetRoot>& extra_roots,
+                                 std::size_t files_ok) {
+    {
+        std::lock_guard lock(rt.patch_telemetry_mutex);
+        rt.patch_conflicts.clear();
+        rt.patch_conflicts_total = 0u;
+        rt.patch_applied_targets.clear();
+        rt.patch_binary_skips = 0u;
+        rt.patch_runtime_failures = 0u;
+    }
+    if (files_ok < 2u) {
+        return;
+    }
+
+    std::error_code ec;
+    const std::filesystem::path canon_mods = std::filesystem::weakly_canonical(rt.mods_dir, ec);
+    const std::filesystem::path scan_root = ec ? rt.mods_dir : canon_mods;
+    ec.clear();
+
+    std::vector<std::pair<std::string, std::filesystem::path>> found;
+    const bool mods_is_dir = std::filesystem::is_directory(scan_root, ec) && !ec &&
+                             !(std::filesystem::is_symlink(rt.mods_dir, ec) && !ec);
+    if (mods_is_dir) {
+        collect_active_patch_files_for_conflicts(scan_root, scan_root / "patches", {}, found);
+        ec.clear();
+        std::filesystem::directory_iterator top(scan_root, std::filesystem::directory_options::skip_permission_denied, ec);
+        const std::filesystem::directory_iterator end{};
+        for (; !ec && top != end && found.size() < 256u; top.increment(ec)) {
+            const auto& entry = *top;
+            std::error_code entry_ec;
+            if (entry.is_symlink(entry_ec) || entry_ec || !entry.is_directory(entry_ec) || entry_ec) {
+                continue;
+            }
+            const std::string name = vise_vfs::patch_store_detail::ascii_lower_copy(
+                vise_vfs::patch_store_detail::path_to_utf8(entry.path().filename()));
+            if (name.empty() || name.front() == '.' || name == "patches" || name == "stream" ||
+                name == "textures") {
+                continue;
+            }
+            collect_active_patch_files_for_conflicts(scan_root, entry.path() / "patches", {}, found);
+        }
+    }
+    for (const auto& extra : extra_roots) {
+        if (extra.dir.empty() || found.size() >= 256u) {
+            continue;
+        }
+        std::error_code extra_ec;
+        if ((std::filesystem::is_symlink(extra.dir, extra_ec) && !extra_ec) ||
+            !std::filesystem::is_directory(extra.dir, extra_ec) || extra_ec) {
+            continue;
+        }
+        const std::filesystem::path canon_extra = std::filesystem::weakly_canonical(extra.dir, extra_ec);
+        const std::filesystem::path extra_root = extra_ec ? extra.dir : canon_extra;
+        const std::string norm_prefix = vise_vfs::patch_store_detail::normalize_prefix(extra.prefix);
+        if (!norm_prefix.empty() &&
+            (vise_vfs::patch_store_detail::contains_control(norm_prefix) ||
+             vise_vfs::patch_store_detail::has_dotdot(norm_prefix))) {
+            continue;
+        }
+        collect_active_patch_files_for_conflicts(extra_root, extra_root, norm_prefix, found);
+    }
+    if (found.size() < 2u) {
+        return;
+    }
+
+    std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    found.erase(std::unique(found.begin(), found.end(),
+                            [](const auto& a, const auto& b) { return a.first == b.first; }),
+                found.end());
+
+    std::map<std::string, std::vector<vise_vfs::xml_patch::PatchDocument>> by_target;
+    for (const auto& item : found) {
+        bool enabled_by_preset = true;
+        {
+            std::lock_guard lock(rt.preset_mutex);
+            if (rt.presets_scanned) {
+                enabled_by_preset = rt.preset_registry.is_patch_file_enabled(item.first);
+            }
+        }
+        if (!enabled_by_preset) {
+            continue;
+        }
+        std::error_code sz_ec;
+        const auto fsize = std::filesystem::file_size(item.second, sz_ec);
+        if (sz_ec || fsize > vise_vfs::kMaxPatchFileBytes) {
+            continue;
+        }
+        std::ifstream in(item.second, std::ios::binary);
+        if (!in.is_open()) {
+            continue;
+        }
+        std::string raw(static_cast<std::size_t>(fsize), '\0');
+        if (fsize > 0u) {
+            in.read(raw.data(), static_cast<std::streamsize>(fsize));
+            if (in.gcount() != static_cast<std::streamsize>(fsize)) {
+                continue;
+            }
+        }
+        if (!vise_vfs::patch_store_detail::top_level_enabled(raw)) {
+            continue;
+        }
+        vise_vfs::xml_patch::PatchDocument doc;
+        std::string err;
+        if (vise_vfs::xml_patch::parse_patch_document(raw, item.first, doc, err)) {
+            by_target[doc.target].push_back(std::move(doc));
+        }
+    }
+
+    struct BitTouch {
+        std::string mod;
+        std::uint64_t sets = 0u;
+        std::uint64_t clears = 0u;
+    };
+
+    std::lock_guard lock(rt.patch_telemetry_mutex);
+    for (auto& [target, docs] : by_target) {
+        if (docs.size() < 2u) {
+            continue;
+        }
+        vise_vfs::xml_patch::sort_patches(docs);
+        std::map<std::pair<std::string, std::string>, std::string> writers;
+        std::map<std::string, std::string> removed;
+        std::map<std::pair<std::string, std::string>, std::vector<BitTouch>> bits;
+
+        for (const auto& doc : docs) {
+            for (const auto& op : doc.ops) {
+                const auto rem_it = removed.find(op.path);
+                if (rem_it != removed.end() && rem_it->second != doc.mod) {
+                    if (op.op == "remove_node") {
+                        record_patch_conflict_locked(rt, VfsRuntime::RecordedPatchConflict{
+                            target, rem_it->second, doc.mod, "#node", op.path, "remove_node"});
+                    }
+                    continue;
+                }
+                if (op.op == "set_attr") {
+                    const std::string field = "@" + op.attr;
+                    const auto key = std::make_pair(op.path, field);
+                    const auto it = writers.find(key);
+                    if (it != writers.end() && it->second != doc.mod) {
+                        record_patch_conflict_locked(rt, VfsRuntime::RecordedPatchConflict{
+                            target, it->second, doc.mod, field, op.path, "set_attr"});
+                    }
+                    writers[key] = doc.mod;
+                } else if (op.op == "set_text") {
+                    const std::string field = "#text";
+                    const auto key = std::make_pair(op.path, field);
+                    const auto it = writers.find(key);
+                    if (it != writers.end() && it->second != doc.mod) {
+                        record_patch_conflict_locked(rt, VfsRuntime::RecordedPatchConflict{
+                            target, it->second, doc.mod, field, op.path, "set_text"});
+                    }
+                    writers[key] = doc.mod;
+                } else if (op.op == "remove_node") {
+                    const std::string field = "#node";
+                    const auto key = std::make_pair(op.path, field);
+                    const auto it = writers.find(key);
+                    if (it != writers.end() && it->second != doc.mod) {
+                        record_patch_conflict_locked(rt, VfsRuntime::RecordedPatchConflict{
+                            target, it->second, doc.mod, field, op.path, "remove_node"});
+                    }
+                    writers[key] = doc.mod;
+                    removed[op.path] = doc.mod;
+                } else if (op.op == "bitset_set" || op.op == "bitset_clear") {
+                    std::uint64_t mask = 0u;
+                    if (!parse_patch_mask_u64(op.mask, mask)) {
+                        continue;
+                    }
+                    const std::string field = (op.has_attr && !op.attr.empty()) ? ("@" + op.attr) : "#text";
+                    const bool setting = (op.op == "bitset_set");
+                    auto& touches = bits[std::make_pair(op.path, field)];
+                    for (const auto& touch : touches) {
+                        if (touch.mod == doc.mod) {
+                            continue;
+                        }
+                        const std::uint64_t overlap = setting ? (mask & touch.clears) : (mask & touch.sets);
+                        if (overlap != 0u) {
+                            record_patch_conflict_locked(rt, VfsRuntime::RecordedPatchConflict{
+                                target, touch.mod, doc.mod, field, op.path, "bitset overlap"});
+                        }
+                    }
+                    bool updated = false;
+                    for (auto& touch : touches) {
+                        if (touch.mod == doc.mod) {
+                            if (setting) {
+                                touch.sets |= mask;
+                            } else {
+                                touch.clears |= mask;
+                            }
+                            updated = true;
+                            break;
+                        }
+                    }
+                    if (!updated) {
+                        BitTouch created{};
+                        created.mod = doc.mod;
+                        if (setting) {
+                            created.sets = mask;
+                        } else {
+                            created.clears = mask;
+                        }
+                        touches.push_back(std::move(created));
+                    }
+                }
+            }
+        }
+    }
+}
+
 void scan_xml_patches(VfsRuntime& rt,
                       const std::vector<vise_vfs::xml_presets::PresetRoot>& extra_roots) {
     rt.patch_store.set_log(&on_patch_log, &rt);
     rt.patch_store.set_log_conflicts(rt.config.log_patch_conflicts);
     if (!rt.config.enable_xml_patches) {
         rt.patch_store.clear();
+        {
+            std::lock_guard lock(rt.patch_telemetry_mutex);
+            rt.patch_conflicts.clear();
+            rt.patch_conflicts_total = 0u;
+            rt.patch_applied_targets.clear();
+            rt.patch_binary_skips = 0u;
+            rt.patch_runtime_failures = 0u;
+        }
         rt.hook.set_patch_store(nullptr);
         log_msg(rt.host, VISE_LOG_INFO, "[vise-vfs] xml patches disabled");
         return;
     }
     const auto st = rt.patch_store.scan(rt.mods_dir, extra_roots);
+    scan_static_patch_conflicts(rt, extra_roots, st.files_ok);
     rt.hook.set_patch_store(&rt.patch_store);
     log_patch_scan(rt, st);
 }
@@ -1736,7 +2228,16 @@ std::filesystem::path resolve_base_dir(const std::filesystem::path& plugin_dir) 
     return plugin_dir;
 }
 
-std::filesystem::path resolve_host_root_or_base(const std::filesystem::path& plugin_dir) {
+std::filesystem::path resolve_host_root_or_base(const vise_host_api_v1* host,
+                                                const std::filesystem::path& plugin_dir) {
+    if (host != nullptr) {
+        vise_host_info_v1 hi{};
+        hi.size = sizeof(hi);
+        if (vise::Host(host).host_info(&hi) == VISE_OK &&
+            hi.runner_root.data != nullptr && hi.runner_root.len > 0u) {
+            return utf8_to_path(std::string_view(hi.runner_root.data, hi.runner_root.len));
+        }
+    }
 #ifdef _WIN32
     HMODULE core = GetModuleHandleW(L"vise_core.dll");
     FARPROC proc = core != nullptr ? GetProcAddress(core, "vise_core_get_host_info_v1") : nullptr;
@@ -1757,7 +2258,7 @@ std::filesystem::path resolve_host_root_or_base(const std::filesystem::path& plu
 
 void configure_runtime_paths(VfsRuntime& rt) {
     rt.plugin_dir = current_module_dir();
-    rt.base_dir = resolve_host_root_or_base(rt.plugin_dir);
+    rt.base_dir = resolve_host_root_or_base(rt.host, rt.plugin_dir);
 
     // Load optional vise-vfs.ini from base_dir or plugin_dir
     bool found_cfg = false;
@@ -1774,6 +2275,20 @@ void configure_runtime_paths(VfsRuntime& rt) {
 
     const std::filesystem::path packages_rel = utf8_to_path(rt.config.packages_dir);
     rt.packages_dir = packages_rel.is_absolute() ? packages_rel : (rt.base_dir / packages_rel);
+
+    if (!found_cfg && rt.host != nullptr) {
+        vise_host_info_v1 hi{};
+        hi.size = sizeof(hi);
+        if (vise::Host(rt.host).host_info(&hi) == VISE_OK) {
+            if (hi.mods_dir.data != nullptr && hi.mods_dir.len > 0u) {
+                rt.mods_dir = utf8_to_path(std::string_view(hi.mods_dir.data, hi.mods_dir.len));
+                rt.stream_dir = rt.mods_dir / "stream";
+            }
+            if (hi.packages_dir.data != nullptr && hi.packages_dir.len > 0u) {
+                rt.packages_dir = utf8_to_path(std::string_view(hi.packages_dir.data, hi.packages_dir.len));
+            }
+        }
+    }
 }
 
 std::vector<std::filesystem::path> collect_package_override_roots(const VfsRuntime& rt) {
@@ -1863,17 +2378,101 @@ void VISE_CALL menu_on_dump_status(void* user) {
 }
 
 void clear_preset_menu_toggles(VfsRuntime& rt) noexcept {
-    if (rt.menu_ext != nullptr) {
+    std::vector<vise_menu_ext_handle_t> handles;
+    {
+        std::lock_guard lock(rt.preset_mutex);
         for (const auto& slot : rt.preset_toggles) {
-            if (slot && slot->handle != 0u && rt.menu_ext->unregister_item != nullptr) {
-                try {
-                    (void)rt.menu_ext->unregister_item(slot->handle);
-                } catch (...) {
-                }
+            if (slot && slot->handle != 0u) {
+                handles.push_back(slot->handle);
+            }
+        }
+        rt.preset_toggles.clear();
+    }
+    if (rt.menu_ext != nullptr && rt.menu_ext->unregister_item != nullptr) {
+        for (const vise_menu_ext_handle_t handle : handles) {
+            try {
+                (void)rt.menu_ext->unregister_item(handle);
+            } catch (...) {
             }
         }
     }
-    rt.preset_toggles.clear();
+}
+
+void scan_xml_presets(VfsRuntime& rt) {
+    bool ok = false;
+    std::string error;
+    {
+        std::lock_guard lock(rt.preset_mutex);
+        ok = rt.preset_registry.scan(rt.mods_dir, rt.pkg_patch_roots);
+        rt.presets_scanned = ok;
+        error = rt.preset_registry.last_error();
+    }
+    if (!ok) {
+        // Missing mods/ with no package patches is normal on clean installs.
+        if (error != "mods root is not a directory") {
+            log_msg(rt.host, VISE_LOG_WARN,
+                    std::string("[vise-vfs] preset discovery skipped") +
+                        (error.empty() ? std::string() : (": " + error)));
+        }
+    } else if (!error.empty()) {
+        log_msg(rt.host, VISE_LOG_WARN,
+                std::string("[vise-vfs] preset discovery: ") + error);
+    }
+}
+
+void sync_preset_menu_toggle_states(VfsRuntime& rt, const PresetToggleBinding* skip_slot = nullptr) noexcept {
+    if (rt.menu_ext == nullptr || rt.menu_ext->set_toggle_state == nullptr) {
+        return;
+    }
+    std::vector<std::pair<vise_menu_ext_handle_t, int32_t>> updates;
+    {
+        std::lock_guard lock(rt.preset_mutex);
+        for (const auto& other : rt.preset_toggles) {
+            if (!other || other.get() == skip_slot || other->handle == 0u) {
+                continue;
+            }
+            bool other_on = false;
+            for (const auto& preset : rt.preset_registry.presets()) {
+                if (preset.id == other->id) {
+                    other_on = preset.enabled;
+                    break;
+                }
+            }
+            updates.emplace_back(other->handle, other_on ? 1 : 0);
+        }
+    }
+    for (const auto& [handle, val] : updates) {
+        try {
+            (void)rt.menu_ext->set_toggle_state(handle, val);
+        } catch (...) {
+        }
+    }
+}
+
+bool apply_preset_toggle(VfsRuntime& rt,
+                         std::string_view id,
+                         bool on,
+                         std::string& out_error,
+                         const PresetToggleBinding* skip_menu_slot = nullptr) {
+    out_error.clear();
+    {
+        std::lock_guard lock(rt.preset_mutex);
+        if (!rt.presets_scanned) {
+            rt.presets_scanned = rt.preset_registry.scan(rt.mods_dir, rt.pkg_patch_roots);
+        }
+        if (!rt.preset_registry.toggle_preset(id, on)) {
+            out_error = rt.preset_registry.last_error().empty()
+                ? std::string("unknown preset")
+                : rt.preset_registry.last_error();
+            return false;
+        }
+        if (!rt.preset_registry.save_state(rt.mods_dir)) {
+            out_error = "failed to write mods/.vise_presets.json";
+            return false;
+        }
+    }
+    sync_preset_menu_toggle_states(rt, skip_menu_slot);
+    return true;
 }
 
 void VISE_CALL menu_on_toggle_preset(void* user, int32_t enabled) {
@@ -1883,33 +2482,26 @@ void VISE_CALL menu_on_toggle_preset(void* user, int32_t enabled) {
     }
     VfsRuntime* rt = slot->rt;
     const bool on = enabled != 0;
-    if (!rt->preset_registry.toggle_preset(slot->id, on)) {
-        log_msg(rt->host, VISE_LOG_WARN,
-                std::string("[vise-vfs] preset toggle failed: ") + rt->preset_registry.last_error());
+    std::string error;
+    if (!apply_preset_toggle(*rt, slot->id, on, error, slot)) {
+        log_msg(rt->host, VISE_LOG_WARN, std::string("[vise-vfs] preset toggle failed: ") + error);
         return;
     }
-    if (!rt->preset_registry.save_state(rt->mods_dir)) {
-        log_msg(rt->host, VISE_LOG_WARN, "[vise-vfs] failed to write mods/.vise_presets.json");
-        return;
-    }
-    if (rt->menu_ext != nullptr && rt->menu_ext->set_toggle_state != nullptr) {
-        for (const auto& other : rt->preset_toggles) {
-            if (!other || other.get() == slot || other->handle == 0u) {
-                continue;
-            }
-            bool other_on = false;
-            for (const auto& preset : rt->preset_registry.presets()) {
-                if (preset.id == other->id) {
-                    other_on = preset.enabled;
-                    break;
-                }
-            }
-            (void)rt->menu_ext->set_toggle_state(other->handle, other_on ? 1 : 0);
-        }
+    {
+        std::lock_guard lock(rt->broadcast_mutex);
+        rt->pending_rescan_broadcast.pending = true;
+        rt->pending_rescan_broadcast.ok = true;
+        rt->pending_rescan_broadcast.reply_console = false;
+        rt->pending_rescan_broadcast.reason = "preset_set";
+        rt->pending_rescan_broadcast.view = "status";
+        rt->pending_rescan_broadcast.request_id.clear();
+        rt->pending_rescan_broadcast.error.clear();
+        rt->pending_rescan_broadcast.preset_id = slot->id;
+        rt->pending_rescan_broadcast.preset_enabled = on;
     }
     rt->rescan_requested.store(true, std::memory_order_release);
     log_msg(rt->host, VISE_LOG_INFO,
-            std::string("[vise-vfs] preset ") + slot->id + (on ? " ENABLED" : "DISABLED"));
+            std::string("[vise-vfs] preset ") + slot->id + (on ? " ENABLED" : " DISABLED"));
 }
 
 void register_preset_menu_toggles(VfsRuntime& rt) {
@@ -1917,18 +2509,17 @@ void register_preset_menu_toggles(VfsRuntime& rt) {
         return;
     }
     clear_preset_menu_toggles(rt);
-    if (!rt.preset_registry.scan(rt.mods_dir, rt.pkg_patch_roots)) {
-        const std::string& error = rt.preset_registry.last_error();
-        log_msg(rt.host, VISE_LOG_WARN,
-                std::string("[vise-vfs] preset discovery skipped") +
-                    (error.empty() ? std::string() : (": " + error)));
-        return;
+    std::vector<vise_vfs::xml_presets::PresetManifest> snapshot;
+    {
+        std::lock_guard lock(rt.preset_mutex);
+        if (!rt.presets_scanned) {
+            rt.presets_scanned = rt.preset_registry.scan(rt.mods_dir, rt.pkg_patch_roots);
+        }
+        snapshot = rt.preset_registry.presets();
     }
-    if (!rt.preset_registry.last_error().empty()) {
-        log_msg(rt.host, VISE_LOG_WARN,
-                std::string("[vise-vfs] preset discovery: ") + rt.preset_registry.last_error());
-    }
-    for (const auto& preset : rt.preset_registry.presets()) {
+    std::vector<std::unique_ptr<PresetToggleBinding>> registered;
+    registered.reserve(snapshot.size());
+    for (const auto& preset : snapshot) {
         auto slot = std::make_unique<PresetToggleBinding>();
         slot->rt = &rt;
         slot->id = preset.id;
@@ -1946,7 +2537,637 @@ void register_preset_menu_toggles(VfsRuntime& rt) {
         if (status != VISE_OK || raw->handle == 0u) {
             continue;
         }
-        rt.preset_toggles.push_back(std::move(slot));
+        registered.push_back(std::move(slot));
+    }
+    std::lock_guard lock(rt.preset_mutex);
+    rt.preset_toggles = std::move(registered);
+}
+
+struct VfsStateEmitOptions {
+    bool ok = true;
+    bool reply_console = false;
+    bool rescan_pending = false;
+    std::string reason{"query"};
+    std::string view{"status"};
+    std::string request_id{};
+    std::string error{};
+    std::string preset_id{};
+    bool preset_enabled = false;
+};
+
+const char* hook_state_label(bool installed, bool failed) noexcept {
+    return installed ? "active" : (failed ? "failed" : "deferred");
+}
+
+std::string build_vfs_state_json(VfsRuntime& rt, const VfsStateEmitOptions& opts, bool compact_strings = false) {
+    using vise_vfs::xml_presets::detail::append_json_string;
+
+    const auto l1_st = rt.index.stats();
+    const auto l1_cnt = rt.index.counters();
+    const auto l2_st = rt.stream_index.stats();
+    const auto l2_sc = rt.stream_index.state_counts();
+    const auto l2_cnt = rt.stream_index.counters();
+    const auto anim_cnt = g_anim_catalog.counts();
+    const auto patch_st = rt.patch_store.stats();
+
+    std::vector<vise_vfs::xml_presets::PresetManifest> presets;
+    {
+        std::lock_guard lock(rt.preset_mutex);
+        presets = rt.preset_registry.presets();
+    }
+    std::size_t presets_enabled = 0u;
+    for (const auto& preset : presets) {
+        if (preset.enabled) {
+            ++presets_enabled;
+        }
+    }
+
+    std::vector<VfsRuntime::RecordedPatchConflict> conflicts;
+    std::size_t conflict_count = 0u;
+    std::size_t applied_targets = 0u;
+    std::size_t binary_skips = 0u;
+    std::size_t runtime_failures = 0u;
+    {
+        std::lock_guard lock(rt.patch_telemetry_mutex);
+        conflicts = rt.patch_conflicts;
+        conflict_count = rt.patch_conflicts_total;
+        applied_targets = rt.patch_applied_targets.size();
+        binary_skips = rt.patch_binary_skips;
+        runtime_failures = rt.patch_runtime_failures;
+    }
+
+    const std::size_t override_collisions = l1_st.skipped_case_collisions + l2_st.skipped_stem_collisions;
+    const std::size_t total_conflicts = conflict_count + override_collisions;
+    const std::size_t max_mounts = compact_strings ? 16u : 64u;
+    const std::size_t max_conflicts = compact_strings ? 8u : 32u;
+    const std::size_t max_messages = compact_strings ? 4u : 16u;
+    const std::size_t max_presets = compact_strings ? 64u : 128u;
+
+    std::string out;
+    out.reserve(2048u);
+    out += "{\"schema\":\"vise.vfs.state.v1\",\"ok\":";
+    out += opts.ok ? "true" : "false";
+    out += ",\"reason\":";
+    append_json_string(out, opts.reason.empty() ? std::string_view("query") : std::string_view(opts.reason));
+    if (!opts.request_id.empty()) {
+        out += ",\"request_id\":";
+        append_json_string(out, opts.request_id);
+    }
+    out += ",\"error\":";
+    append_json_string(out, opts.error);
+    out += ",\"generation\":";
+    out += std::to_string(rt.vfs_state_generation.load(std::memory_order_acquire));
+    out += ",\"rescan_pending\":";
+    out += opts.rescan_pending ? "true" : "false";
+
+    // Layer 1 (loose file overrides)
+    out += ",\"layer1\":{\"hook\":\"";
+    out += hook_state_label(rt.hook.installed(), rt.hook_permanently_failed.load(std::memory_order_acquire));
+    out += "\",\"enabled\":";
+    out += rt.index.enabled() ? "true" : "false";
+    out += ",\"files\":";
+    out += std::to_string(l1_st.file_count);
+    out += ",\"mounts_count\":";
+    out += std::to_string(l1_st.mount_count);
+    out += ",\"mounts\":[";
+    const std::size_t mount_limit = std::min(l1_st.mounts.size(), max_mounts);
+    for (std::size_t i = 0u; i < mount_limit; ++i) {
+        if (i != 0u) {
+            out.push_back(',');
+        }
+        append_json_string(out, l1_st.mounts[i]);
+    }
+    out += "],\"total_bytes\":";
+    out += std::to_string(static_cast<unsigned long long>(l1_st.total_bytes));
+    out += ",\"lookups\":";
+    out += std::to_string(static_cast<unsigned long long>(l1_cnt.lookups_total));
+    out += ",\"hits\":";
+    out += std::to_string(static_cast<unsigned long long>(l1_cnt.redirect_hits));
+    out += ",\"rewrites\":";
+    out += std::to_string(static_cast<unsigned long long>(l1_cnt.device_calls_rewritten));
+    out += ",\"awc_banks\":";
+    out += std::to_string(l1_st.awc_bank_count);
+    out += ",\"case_collisions\":";
+    out += std::to_string(l1_st.skipped_case_collisions);
+    out += ",\"skipped_long_paths\":";
+    out += std::to_string(l1_st.skipped_long_paths);
+    out += ",\"skipped_symlinks\":";
+    out += std::to_string(l1_st.skipped_symlinks);
+    out += "}";
+
+    // Layer 2 (RawStreamer single streaming assets)
+    out += ",\"layer2\":{\"hook\":\"";
+    out += hook_state_label(rt.stream_hook.installed(),
+                            rt.stream_hook_permanently_failed.load(std::memory_order_acquire));
+    out += "\",\"enabled\":";
+    out += rt.stream_index.enabled() ? "true" : "false";
+    out += ",\"files\":";
+    out += std::to_string(l2_st.file_count);
+    out += ",\"bound\":";
+    out += std::to_string(l2_sc.active_bound());
+    out += ",\"pending\":";
+    out += std::to_string(l2_sc.pending);
+    out += ",\"failed\":";
+    out += std::to_string(l2_sc.failed);
+    out += ",\"mount_intercepts\":";
+    out += std::to_string(static_cast<unsigned long long>(l2_cnt.mount_intercepts));
+    out += ",\"addons\":";
+    out += std::to_string(static_cast<unsigned long long>(l2_cnt.addons_registered));
+    out += ",\"late_replacements\":";
+    out += std::to_string(static_cast<unsigned long long>(l2_cnt.late_replacements));
+    out += ",\"skipped_loaded\":";
+    out += std::to_string(static_cast<unsigned long long>(l2_cnt.skipped_loaded));
+    out += ",\"stem_collisions\":";
+    out += std::to_string(l2_st.skipped_stem_collisions);
+    out += ",\"anim_clip_dicts\":";
+    out += std::to_string(anim_cnt.clip_dicts);
+    out += ",\"anim_network_defs\":";
+    out += std::to_string(anim_cnt.network_defs);
+    out += ",\"anim_frame_filters\":";
+    out += std::to_string(anim_cnt.frame_filters);
+    out += "}";
+
+    // Declarative XML patches & conflicts
+    out += ",\"patches\":{\"enabled\":";
+    out += rt.config.enable_xml_patches ? "true" : "false";
+    out += ",\"generation\":";
+    out += std::to_string(static_cast<unsigned long long>(rt.patch_store.generation()));
+    out += ",\"files_seen\":";
+    out += std::to_string(patch_st.files_seen);
+    out += ",\"files_ok\":";
+    out += std::to_string(patch_st.files_ok);
+    out += ",\"targets\":";
+    out += std::to_string(patch_st.targets);
+    out += ",\"warnings\":";
+    out += std::to_string(patch_st.warnings);
+    out += ",\"errors\":";
+    out += std::to_string(patch_st.errors);
+    out += ",\"skipped\":";
+    out += std::to_string(patch_st.skipped);
+    out += ",\"applied_targets\":";
+    out += std::to_string(applied_targets);
+    out += ",\"binary_skips\":";
+    out += std::to_string(binary_skips);
+    out += ",\"runtime_failures\":";
+    out += std::to_string(runtime_failures);
+    out += ",\"conflict_count\":";
+    out += std::to_string(conflict_count);
+    out += ",\"conflicts\":[";
+    const std::size_t conflict_limit = std::min(conflicts.size(), max_conflicts);
+    for (std::size_t i = 0u; i < conflict_limit; ++i) {
+        if (i != 0u) {
+            out.push_back(',');
+        }
+        const auto& c = conflicts[i];
+        out += "{\"target\":";
+        append_json_string(out, c.target);
+        out += ",\"mod_a\":";
+        append_json_string(out, c.mod_a);
+        out += ",\"mod_b\":";
+        append_json_string(out, c.mod_b);
+        out += ",\"field\":";
+        append_json_string(out, c.field);
+        out += ",\"path\":";
+        append_json_string(out, c.path);
+        out += ",\"detail\":";
+        append_json_string(out, c.detail);
+        out.push_back('}');
+    }
+    out += "],\"messages\":[";
+    const std::size_t msg_limit = std::min(patch_st.messages.size(), max_messages);
+    for (std::size_t i = 0u; i < msg_limit; ++i) {
+        if (i != 0u) {
+            out.push_back(',');
+        }
+        append_json_string(out, patch_st.messages[i]);
+    }
+    out += "]}";
+
+    // XML tuning presets
+    out += ",\"presets\":[";
+    const std::size_t preset_limit = std::min(presets.size(), max_presets);
+    for (std::size_t i = 0u; i < preset_limit; ++i) {
+        if (i != 0u) {
+            out.push_back(',');
+        }
+        const auto& p = presets[i];
+        out += "{\"id\":";
+        append_json_string(out, p.id);
+        out += ",\"title\":";
+        append_json_string(out, p.title);
+        out += ",\"description\":";
+        append_json_string(out, compact_strings ? std::string_view{} : std::string_view(p.description));
+        out += ",\"group\":";
+        append_json_string(out, p.group);
+        out += ",\"enabled\":";
+        out += p.enabled ? "true" : "false";
+        out += ",\"default_enabled\":";
+        out += p.default_enabled ? "true" : "false";
+        out += ",\"mod_relative\":";
+        append_json_string(out, p.mod_relative);
+        out += ",\"patch_count\":";
+        out += std::to_string(p.patch_files.size());
+        out += ",\"patches\":[";
+        if (!compact_strings) {
+            for (std::size_t j = 0u; j < p.patch_files.size(); ++j) {
+                if (j != 0u) {
+                    out.push_back(',');
+                }
+                append_json_string(out, p.patch_files[j]);
+            }
+        }
+        out += "]}";
+    }
+    out += "]";
+
+    // Top-level summary counters
+    out += ",\"counts\":{\"overrides\":";
+    out += std::to_string(l1_st.file_count);
+    out += ",\"stream_files\":";
+    out += std::to_string(l2_st.file_count);
+    out += ",\"patches_ok\":";
+    out += std::to_string(patch_st.files_ok);
+    out += ",\"patch_targets\":";
+    out += std::to_string(patch_st.targets);
+    out += ",\"presets_total\":";
+    out += std::to_string(presets.size());
+    out += ",\"presets_enabled\":";
+    out += std::to_string(presets_enabled);
+    out += ",\"patch_conflicts\":";
+    out += std::to_string(conflict_count);
+    out += ",\"override_collisions\":";
+    out += std::to_string(override_collisions);
+    out += ",\"conflicts\":";
+    out += std::to_string(total_conflicts);
+    out += ",\"warnings\":";
+    out += std::to_string(patch_st.warnings);
+    out += ",\"errors\":";
+    out += std::to_string(patch_st.errors);
+    out += "}}";
+
+    if (!compact_strings && out.size() > VISE_EVENT_MAX_PAYLOAD_BYTES) {
+        return build_vfs_state_json(rt, opts, true);
+    }
+    return out;
+}
+
+void emit_vfs_console_reply(VfsRuntime& rt, const VfsStateEmitOptions& opts) {
+    if (!opts.reply_console || !host_can_emit_event(rt.host)) {
+        return;
+    }
+    if (!opts.ok) {
+        emit_console_print_line(rt.host, "! [vfs] " + (opts.error.empty() ? std::string("operation failed") : opts.error));
+        return;
+    }
+
+    const auto l1_st = rt.index.stats();
+    const auto l1_cnt = rt.index.counters();
+    const auto l2_st = rt.stream_index.stats();
+    const auto l2_sc = rt.stream_index.state_counts();
+    const auto patch_st = rt.patch_store.stats();
+
+    std::vector<vise_vfs::xml_presets::PresetManifest> presets;
+    {
+        std::lock_guard lock(rt.preset_mutex);
+        presets = rt.preset_registry.presets();
+    }
+    std::size_t presets_enabled = 0u;
+    for (const auto& preset : presets) {
+        if (preset.enabled) {
+            ++presets_enabled;
+        }
+    }
+
+    std::vector<VfsRuntime::RecordedPatchConflict> conflicts;
+    std::size_t conflict_count = 0u;
+    std::size_t applied_targets = 0u;
+    {
+        std::lock_guard lock(rt.patch_telemetry_mutex);
+        conflicts = rt.patch_conflicts;
+        conflict_count = rt.patch_conflicts_total;
+        applied_targets = rt.patch_applied_targets.size();
+    }
+
+    if (opts.reason == "preset_set" && !opts.preset_id.empty()) {
+        char buf[320]{};
+        std::snprintf(buf, sizeof(buf),
+                      "= [vfs] preset %s -> %s (presets=%zu/%zu, patches=%zu file(s) / %zu target(s), conflicts=%zu)",
+                      opts.preset_id.c_str(),
+                      opts.preset_enabled ? "ON" : "OFF",
+                      presets_enabled,
+                      presets.size(),
+                      patch_st.files_ok,
+                      patch_st.targets,
+                      conflict_count);
+        emit_console_print_line(rt.host, buf);
+        return;
+    }
+
+    if (opts.reason == "rescan") {
+        char buf[320]{};
+        std::snprintf(buf, sizeof(buf),
+                      "= [vfs] rescan complete: L1=%zu overrides (%zu mounts), L2=%zu stream, patches=%zu (%zu targets, %zu conflicts), presets=%zu/%zu",
+                      l1_st.file_count,
+                      l1_st.mount_count,
+                      l2_st.file_count,
+                      patch_st.files_ok,
+                      patch_st.targets,
+                      conflict_count,
+                      presets_enabled,
+                      presets.size());
+        emit_console_print_line(rt.host, buf);
+        return;
+    }
+
+    if (opts.view == "presets") {
+        emit_console_print_line(rt.host,
+                                "= [vfs] presets (" + std::to_string(presets_enabled) + "/" +
+                                    std::to_string(presets.size()) + " enabled):");
+        if (presets.empty()) {
+            emit_console_print_line(rt.host, "  (no XML tuning presets discovered)");
+            return;
+        }
+        const std::size_t shown = std::min<std::size_t>(presets.size(), 32u);
+        for (std::size_t i = 0u; i < shown; ++i) {
+            const auto& p = presets[i];
+            std::string row = p.enabled ? "  [ON ] " : "  [OFF] ";
+            row += p.id;
+            if (!p.title.empty()) {
+                row += "  \"";
+                row += p.title;
+                row += "\"";
+            }
+            if (!p.group.empty()) {
+                row += "  group=";
+                row += p.group;
+            }
+            row += "  (";
+            row += std::to_string(p.patch_files.size());
+            row += " patch(es))";
+            emit_console_print_line(rt.host, row);
+        }
+        if (presets.size() > shown) {
+            emit_console_print_line(rt.host, "  ... (" + std::to_string(presets.size() - shown) + " more)");
+        }
+        return;
+    }
+
+    char line1[320]{};
+    std::snprintf(line1, sizeof(line1),
+                  "= [vfs] L1: %s (%s) files=%zu mounts=%zu hits=%llu/%llu | L2: %s (%s) files=%zu bound=%zu failed=%zu",
+                  hook_state_label(rt.hook.installed(), rt.hook_permanently_failed.load(std::memory_order_acquire)),
+                  rt.index.enabled() ? "on" : "off",
+                  l1_st.file_count,
+                  l1_st.mount_count,
+                  static_cast<unsigned long long>(l1_cnt.redirect_hits),
+                  static_cast<unsigned long long>(l1_cnt.lookups_total),
+                  hook_state_label(rt.stream_hook.installed(),
+                                   rt.stream_hook_permanently_failed.load(std::memory_order_acquire)),
+                  rt.stream_index.enabled() ? "on" : "off",
+                  l2_st.file_count,
+                  l2_sc.active_bound(),
+                  l2_sc.failed);
+    emit_console_print_line(rt.host, line1);
+
+    char line2[320]{};
+    std::snprintf(line2, sizeof(line2),
+                  "= [vfs] patches: %s files=%zu/%zu targets=%zu applied=%zu presets=%zu/%zu conflicts=%zu warn=%zu err=%zu",
+                  rt.config.enable_xml_patches ? "on" : "off",
+                  patch_st.files_ok,
+                  patch_st.files_seen,
+                  patch_st.targets,
+                  applied_targets,
+                  presets_enabled,
+                  presets.size(),
+                  conflict_count,
+                  patch_st.warnings,
+                  patch_st.errors);
+    emit_console_print_line(rt.host, line2);
+
+    const std::size_t shown_conflicts = std::min<std::size_t>(conflicts.size(), 6u);
+    for (std::size_t i = 0u; i < shown_conflicts; ++i) {
+        const auto& c = conflicts[i];
+        emit_console_print_line(rt.host,
+                                "  conflict: " + c.mod_a + " vs " + c.mod_b + " on " + c.target +
+                                    " (" + c.path + " " + c.field + ")");
+    }
+}
+
+void emit_vfs_state_snapshot(VfsRuntime& rt, const VfsStateEmitOptions& opts) noexcept {
+    try {
+        const std::string payload = build_vfs_state_json(rt, opts);
+        emit_vfs_event(rt.host, "vise.vfs.state", payload);
+        emit_vfs_console_reply(rt, opts);
+    } catch (...) {
+    }
+}
+
+void parse_common_vfs_event_fields(const vise::mod_package::detail::JsonValue& root,
+                                   std::string& request_id,
+                                   bool& reply_console,
+                                   std::string* out_view = nullptr) {
+    using Type = vise::mod_package::detail::JsonValue::Type;
+    if (const auto* req = vise::mod_package::detail::member(root, "request_id")) {
+        if (req->type == Type::string || req->type == Type::number) {
+            request_id = req->text;
+        }
+    }
+    if (const auto* rc = vise::mod_package::detail::member(root, "reply_console")) {
+        if (rc->type == Type::boolean) {
+            reply_console = rc->boolean;
+        }
+    }
+    if (!reply_console) {
+        if (const auto* src = vise::mod_package::detail::member(root, "source");
+            src != nullptr && src->type == Type::string && src->text == "console") {
+            reply_console = true;
+        }
+    }
+    if (out_view != nullptr) {
+        if (const auto* view = vise::mod_package::detail::member(root, "view");
+            view != nullptr && view->type == Type::string && !view->text.empty()) {
+            *out_view = view->text;
+        }
+    }
+}
+
+void VISE_CALL on_event_vfs_query(void* user, vise_str_view_t /*name*/, vise_str_view_t payload) noexcept {
+    auto* rt = static_cast<VfsRuntime*>(user);
+    if (rt == nullptr) {
+        return;
+    }
+    try {
+        VfsStateEmitOptions opts{};
+        opts.ok = true;
+        opts.reason = "query";
+        opts.view = "status";
+        opts.rescan_pending = rt->rescan_requested.load(std::memory_order_acquire) || rt->stream_rescan_pending;
+
+        const std::string_view raw = vise::view(payload);
+        if (!raw.empty()) {
+            vise::mod_package::detail::JsonValue root;
+            vise::mod_package::detail::JsonReader reader(raw);
+            if (reader.parse(root) && root.type == vise::mod_package::detail::JsonValue::Type::object) {
+                parse_common_vfs_event_fields(root, opts.request_id, opts.reply_console, &opts.view);
+            }
+        }
+        emit_vfs_state_snapshot(*rt, opts);
+    } catch (...) {
+    }
+}
+
+void VISE_CALL on_event_vfs_rescan(void* user, vise_str_view_t /*name*/, vise_str_view_t payload) noexcept {
+    auto* rt = static_cast<VfsRuntime*>(user);
+    if (rt == nullptr) {
+        return;
+    }
+    try {
+        std::string request_id;
+        bool reply_console = false;
+        const std::string_view raw = vise::view(payload);
+        if (!raw.empty()) {
+            vise::mod_package::detail::JsonValue root;
+            vise::mod_package::detail::JsonReader reader(raw);
+            if (reader.parse(root) && root.type == vise::mod_package::detail::JsonValue::Type::object) {
+                parse_common_vfs_event_fields(root, request_id, reply_console);
+            }
+        }
+        {
+            std::lock_guard lock(rt->broadcast_mutex);
+            rt->pending_rescan_broadcast.pending = true;
+            rt->pending_rescan_broadcast.ok = true;
+            rt->pending_rescan_broadcast.reply_console = reply_console;
+            rt->pending_rescan_broadcast.reason = "rescan";
+            rt->pending_rescan_broadcast.view = "status";
+            rt->pending_rescan_broadcast.request_id = std::move(request_id);
+            rt->pending_rescan_broadcast.error.clear();
+            rt->pending_rescan_broadcast.preset_id.clear();
+        }
+        rt->rescan_requested.store(true, std::memory_order_release);
+    } catch (...) {
+    }
+}
+
+void VISE_CALL on_event_vfs_preset_set(void* user, vise_str_view_t /*name*/, vise_str_view_t payload) noexcept {
+    auto* rt = static_cast<VfsRuntime*>(user);
+    if (rt == nullptr) {
+        return;
+    }
+    try {
+        using Type = vise::mod_package::detail::JsonValue::Type;
+        VfsStateEmitOptions opts{};
+        opts.reason = "preset_set";
+        opts.view = "presets";
+
+        const std::string_view raw = vise::view(payload);
+        vise::mod_package::detail::JsonValue root;
+        vise::mod_package::detail::JsonReader reader(raw);
+        if (raw.empty() || !reader.parse(root) || root.type != Type::object) {
+            opts.ok = false;
+            opts.error = "vise.vfs.preset.set requires a JSON object payload";
+            log_msg(rt->host, VISE_LOG_WARN, "[vise-vfs] " + opts.error);
+            emit_vfs_state_snapshot(*rt, opts);
+            return;
+        }
+
+        parse_common_vfs_event_fields(root, opts.request_id, opts.reply_console);
+
+        const auto* id_val = vise::mod_package::detail::member(root, "id");
+        const auto* en_val = vise::mod_package::detail::member(root, "enabled");
+        if (id_val == nullptr || id_val->type != Type::string ||
+            !vise_vfs::xml_presets::detail::is_slug(id_val->text)) {
+            opts.ok = false;
+            opts.error = "invalid or missing preset id";
+            log_msg(rt->host, VISE_LOG_WARN, "[vise-vfs] vise.vfs.preset.set: " + opts.error);
+            emit_vfs_state_snapshot(*rt, opts);
+            return;
+        }
+        if (en_val == nullptr || en_val->type != Type::boolean) {
+            opts.ok = false;
+            opts.error = "invalid or missing boolean 'enabled' field";
+            log_msg(rt->host, VISE_LOG_WARN, "[vise-vfs] vise.vfs.preset.set: " + opts.error);
+            emit_vfs_state_snapshot(*rt, opts);
+            return;
+        }
+
+        bool trigger_rescan = true;
+        if (const auto* rescan_val = vise::mod_package::detail::member(root, "rescan");
+            rescan_val != nullptr && rescan_val->type == Type::boolean) {
+            trigger_rescan = rescan_val->boolean;
+        }
+
+        const std::string preset_id = id_val->text;
+        const bool enabled = en_val->boolean;
+        std::string toggle_err;
+        if (!apply_preset_toggle(*rt, preset_id, enabled, toggle_err)) {
+            opts.ok = false;
+            opts.error = toggle_err;
+            opts.preset_id = preset_id;
+            opts.preset_enabled = enabled;
+            log_msg(rt->host, VISE_LOG_WARN, "[vise-vfs] preset toggle failed (" + preset_id + "): " + toggle_err);
+            emit_vfs_state_snapshot(*rt, opts);
+            return;
+        }
+
+        log_msg(rt->host, VISE_LOG_INFO,
+                std::string("[vise-vfs] preset ") + preset_id + (enabled ? " ENABLED" : " DISABLED") +
+                    " (via event bus)");
+
+        if (trigger_rescan) {
+            {
+                std::lock_guard lock(rt->broadcast_mutex);
+                rt->pending_rescan_broadcast.pending = true;
+                rt->pending_rescan_broadcast.ok = true;
+                rt->pending_rescan_broadcast.reply_console = opts.reply_console;
+                rt->pending_rescan_broadcast.reason = "preset_set";
+                rt->pending_rescan_broadcast.view = "presets";
+                rt->pending_rescan_broadcast.request_id = opts.request_id;
+                rt->pending_rescan_broadcast.error.clear();
+                rt->pending_rescan_broadcast.preset_id = preset_id;
+                rt->pending_rescan_broadcast.preset_enabled = enabled;
+            }
+            rt->rescan_requested.store(true, std::memory_order_release);
+            return;
+        }
+
+        rt->vfs_state_generation.fetch_add(1u, std::memory_order_acq_rel);
+        opts.ok = true;
+        opts.preset_id = preset_id;
+        opts.preset_enabled = enabled;
+        emit_vfs_state_snapshot(*rt, opts);
+    } catch (...) {
+    }
+}
+
+void register_vfs_event_handlers(VfsRuntime& rt) noexcept {
+    if (!host_can_subscribe_event(rt.host)) {
+        return;
+    }
+    const vise::Host api(rt.host);
+    (void)api.subscribe_event("vise.vfs.preset.set", &on_event_vfs_preset_set, &rt, &rt.ev_preset_set_handle);
+    (void)api.subscribe_event("vise.vfs.rescan", &on_event_vfs_rescan, &rt, &rt.ev_rescan_handle);
+    (void)api.subscribe_event("vise.vfs.query", &on_event_vfs_query, &rt, &rt.ev_query_handle);
+}
+
+void unregister_vfs_event_handlers(VfsRuntime& rt, const vise_host_api_v1* host) noexcept {
+    if (!host_can_subscribe_event(host)) {
+        rt.ev_preset_set_handle = {};
+        rt.ev_rescan_handle = {};
+        rt.ev_query_handle = {};
+        return;
+    }
+    const vise::Host api(host);
+    if (vise_handle_valid(rt.ev_query_handle)) {
+        (void)api.unsubscribe_event(rt.ev_query_handle);
+        rt.ev_query_handle = {};
+    }
+    if (vise_handle_valid(rt.ev_rescan_handle)) {
+        (void)api.unsubscribe_event(rt.ev_rescan_handle);
+        rt.ev_rescan_handle = {};
+    }
+    if (vise_handle_valid(rt.ev_preset_set_handle)) {
+        (void)api.unsubscribe_event(rt.ev_preset_set_handle);
+        rt.ev_preset_set_handle = {};
     }
 }
 
@@ -2518,7 +3739,9 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
         }
     }
 
+    bool did_l1_rescan = false;
     if (rt->rescan_requested.exchange(false, std::memory_order_acq_rel)) {
+        did_l1_rescan = true;
         {
             std::lock_guard lock(rt->logged_hits_mutex);
             rt->logged_first_hits.clear();
@@ -2531,6 +3754,7 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
         const auto st = rt->index.scan(
             rt->mods_dir, rt->config.max_files, rt->config.allow_rpf_overrides, override_roots(*rt, pkg_roots.overrides));
         format_scan_summary(*rt, st, "hot-rescan");
+        scan_xml_presets(*rt);
         scan_xml_patches(*rt, rt->pkg_patch_roots);
         scan_byte_ranges(*rt, pkg_roots.ranges, "hot-rescan");
         scan_package_labels(*rt, pkg_roots.labels, "hot-rescan");
@@ -2547,9 +3771,11 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
 
     // Defer a rescan if the mount thread is using this generation for native
     // registration. The mount thread never waits for filesystem scanning.
+    bool did_stream_rescan = false;
     if (rt->stream_rescan_pending) {
         const auto sync = rt->stream_index.try_sync();
         if (sync) {
+            did_stream_rescan = true;
             g_anim_catalog.reset();
             const auto stream_st = rt->stream_index.scan(
                 rt->stream_dir, rt->config.max_files, rt->pkg_stream_roots);
@@ -2572,6 +3798,39 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
             rt->stream_sync_needed.store(true, std::memory_order_release);
             rt->menu_stats_dirty.store(true, std::memory_order_release);
         }
+    }
+
+    if (did_l1_rescan || did_stream_rescan) {
+        rt->vfs_state_generation.fetch_add(1u, std::memory_order_acq_rel);
+        VfsStateEmitOptions emit_opts{};
+        emit_opts.ok = true;
+        emit_opts.reason = "rescan";
+        emit_opts.view = "status";
+        emit_opts.rescan_pending = rt->stream_rescan_pending;
+        {
+            std::lock_guard lock(rt->broadcast_mutex);
+            if (rt->pending_rescan_broadcast.pending) {
+                emit_opts.ok = rt->pending_rescan_broadcast.ok;
+                emit_opts.reply_console = rt->pending_rescan_broadcast.reply_console;
+                if (!rt->pending_rescan_broadcast.reason.empty()) {
+                    emit_opts.reason = rt->pending_rescan_broadcast.reason;
+                }
+                if (!rt->pending_rescan_broadcast.view.empty()) {
+                    emit_opts.view = rt->pending_rescan_broadcast.view;
+                }
+                emit_opts.request_id = rt->pending_rescan_broadcast.request_id;
+                emit_opts.error = rt->pending_rescan_broadcast.error;
+                emit_opts.preset_id = rt->pending_rescan_broadcast.preset_id;
+                emit_opts.preset_enabled = rt->pending_rescan_broadcast.preset_enabled;
+                if (!rt->stream_rescan_pending) {
+                    rt->pending_rescan_broadcast = {};
+                } else {
+                    // Console reply emitted once; follow-up state event fires when stream scan finishes.
+                    rt->pending_rescan_broadcast.reply_console = false;
+                }
+            }
+        }
+        emit_vfs_state_snapshot(*rt, emit_opts);
     }
 
     // Reconcile pending/bound Layer 2 stream overrides & add-ons safely on the title thread
@@ -2699,6 +3958,7 @@ bool stop_runtime(std::unique_ptr<VfsRuntime> rt, const vise_host_api_v1* host,
             runtime.hook_log_enabled = false;
         }
         detach_vise_menu(runtime);
+        unregister_vfs_event_handlers(runtime, host);
         if (host != nullptr && vise_handle_valid(runtime.tick_handle)) {
             vise::Host(host).unregister_tick(runtime.tick_handle);
             runtime.tick_handle = {};
@@ -2886,6 +4146,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
                                         override_roots(*rt, pkg_roots.overrides));
         }
         format_scan_summary(*rt, scan_stats, "initial scan");
+        scan_xml_presets(*rt);
         scan_xml_patches(*rt, rt->pkg_patch_roots);
         vise_vfs::range_reads::set_log(&on_range_log, rt.get());
         scan_byte_ranges(*rt, pkg_roots.ranges, "initial scan");
@@ -2927,6 +4188,15 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         if (tick_status != VISE_OK) {
             (void)stop_runtime(std::move(rt), host);
             return tick_status;
+        }
+        register_vfs_event_handlers(*rt);
+        rt->vfs_state_generation.store(1u, std::memory_order_release);
+        {
+            VfsStateEmitOptions init_opts{};
+            init_opts.ok = true;
+            init_opts.reason = "init";
+            init_opts.view = "status";
+            emit_vfs_state_snapshot(*rt, init_opts);
         }
 
         if (rt->attach_watcher.joinable()) {
